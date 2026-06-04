@@ -18,7 +18,7 @@ dependencies = [
     "httpx==0.28.1",
     "humanfriendly==10.0",
     "ibx-sdk==0.7.7",
-    "idna==3.11",
+    "idna==3.15",
     "linkify-it-py>=2.1.0",
     "markdown-it-py==4.0.0",
     "mdit-py-plugins==0.5.0",
@@ -35,5 +35,5 @@ dependencies = [
     "typing-extensions==4.15.0",
     "typing-inspection==0.4.2",
     "uc-micro-py>=2.0.0",
-    "urllib3==2.6.3",
+    "urllib3==2.7.0",
 ]
