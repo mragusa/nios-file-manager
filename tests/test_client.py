@@ -1,8 +1,10 @@
 import json
+import base64
 from pathlib import Path
 import ssl
 import tempfile
 import unittest
+from urllib.parse import quote
 from unittest.mock import patch
 
 import httpx
@@ -39,6 +41,7 @@ class ClientTests(unittest.TestCase):
             conn = client._gift.conn
             client.disconnect()
             self.assertTrue(conn.is_closed)
+            self.assertEqual(client._secrets, ())
 
     def test_grid_service_status(self):
         for status in ("RUNNING", None):
@@ -199,6 +202,7 @@ class ClientTests(unittest.TestCase):
                 client.connect("user", "password")
         self.assertTrue(connections[0].is_closed)
         self.assertIsNone(client._gift.conn)
+        self.assertEqual(client._secrets, ())
 
     def test_upload_failure_does_not_finalize(self):
         functions = []
@@ -217,6 +221,74 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(NiosError):
                 self.client(handler).upload(source, "/file")
         self.assertEqual(functions, ["uploadinit"])
+
+    def test_upload_diagnostic_phases(self):
+        phases = ("preflight", "uploadinit", "multipart transfer", "setfiledest")
+        for failed, phase in enumerate(phases):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                calls = []
+                def handler(request):
+                    calls.append(request)
+                    if len(calls) == failed + 1:
+                        return httpx.Response(400, json={
+                            "code": "Client.Ibap", "text": "Invalid argument",
+                            "Error": "never expose this", "trace": "private trace"})
+                    if request.method == "GET":
+                        return httpx.Response(200, json=[])
+                    return httpx.Response(200, json={
+                        "url": "https://grid.example/transfer", "token": "private"})
+                source = Path(directory) / "capture.cap"
+                source.write_bytes(b"test")
+                with self.assertRaises(NiosError) as caught:
+                    self.client(handler).upload(source, "/capture.cap")
+                message = str(caught.exception)
+                for expected in (phase, "400", "Client.Ibap", "Invalid argument"):
+                    self.assertIn(expected, message)
+                self.assertNotIn("never expose", message)
+                self.assertNotIn("private trace", message)
+                self.assertEqual(len(calls), failed + 1)
+
+    def test_safe_response_diagnostics(self):
+        password = "pass word/&"
+        token = "transfer token/&"
+        url = "https://grid.example/private/path?token=secret"
+        sensitive = (password, token, url, "dXNlcjpwYXNzd29yZA==")
+        variants = [v for secret in sensitive for v in (
+            secret, quote(secret, safe=""), base64.b64encode(secret.encode()).decode())]
+        response = httpx.Response(400, json={
+            "code": " ".join(variants),
+            "text": "\x1b[31m" + " ".join(variants) + "\n" + "x" * 1000,
+            "Error": "ignored"})
+        with self.assertRaises(NiosError) as caught:
+            NiosClient._status(response, sensitive=sensitive)
+        message = str(caught.exception)
+        for value in variants:
+            self.assertNotIn(value, message)
+        self.assertNotIn("\x1b", message)
+        self.assertNotIn("\n", message)
+        self.assertLess(len(message), 600)
+        with self.assertRaisesRegex(NiosError, r"HTTP 400") as caught:
+            NiosClient._status(httpx.Response(400, text="<html>private body</html>"))
+        self.assertNotIn("private body", str(caught.exception))
+        client = self.client(lambda r: httpx.Response(200, text="not JSON"))
+        with self.assertRaisesRegex(NiosError, r"listing.*invalid JSON.*200"):
+            client.list_files()
+
+    def test_transport_diagnostics_do_not_echo_exception(self):
+        for error, expected in ((httpx.ReadTimeout, "timed out"),
+                                (httpx.ConnectError, "transport failure")):
+            def handler(request):
+                raise error("https://grid.example/private?token=secret", request=request)
+            with self.assertRaisesRegex(NiosError, expected) as caught:
+                self.client(handler).list_files()
+            self.assertNotIn("secret", str(caught.exception))
+
+    def test_request_value_error_does_not_mask_original_failure(self):
+        def handler(request):
+            raise ValueError("private request detail")
+        with self.assertRaisesRegex(NiosError, "request could not be constructed") as caught:
+            self.client(handler).list_files()
+        self.assertNotIn("private request detail", str(caught.exception))
 
     def test_repeated_pagination_token_fails(self):
         calls = []

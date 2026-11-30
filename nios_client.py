@@ -1,13 +1,14 @@
 """Bounded, TLS-verified WAPI file operations using ibx-sdk session composition."""
 
 from dataclasses import dataclass
+import base64
 import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import ssl
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 import certifi
 import httpx
@@ -86,8 +87,10 @@ class NiosClient:
         self._gift = Gift(grid_mgr=host, wapi_ver=wapi_version,
                           ssl_verify=False if insecure else self.ca_bundle, timeout=timeout)
         self._origin = parsed
+        self._secrets = ()
 
     def disconnect(self) -> None:
+        self._secrets = ()
         if self._gift.conn is not None:
             self._gift.conn.close()
             self._gift.conn = None
@@ -97,10 +100,12 @@ class NiosClient:
         self.disconnect()
         if not username or not password:
             raise NiosError("Username and password are required.")
-        self._gift.conn = httpx.Client(
-            auth=httpx.BasicAuth(username, password), verify=self._tls,
-            timeout=self.timeout, follow_redirects=False, trust_env=False)
+        self._secrets = (password, base64.b64encode(
+            f"{username}:{password}".encode()).decode())
         try:
+            self._gift.conn = httpx.Client(
+                auth=httpx.BasicAuth(username, password), verify=self._tls,
+                timeout=self.timeout, follow_redirects=False, trust_env=False)
             rows = self._json("GET", "grid", params={"_return_fields": "name,service_status"})
             if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
                 raise NiosError("Malformed grid response.")
@@ -122,26 +127,72 @@ class NiosClient:
         return self._gift.conn
 
     @staticmethod
-    def _status(response):
+    def _status(response, context="Appliance request", sensitive=()):
         if not 200 <= response.status_code < 300:
-            raise NiosError(f"Appliance request failed (HTTP {response.status_code}).")
+            detail = NiosClient._error_detail(response, sensitive)
+            raise NiosError(f"{context} failed (HTTP {response.status_code}){detail}.")
+
+    @staticmethod
+    def _error_detail(response, sensitive):
+        # Never display raw bodies, Error fields, traces, or arbitrary JSON values.
+        if not response.is_stream_consumed or len(response.content) > 65536:
+            return ""
+        try:
+            data = response.json()
+        except ValueError:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        fields = []
+        for key in ("code", "text"):
+            value = data.get(key)
+            if not isinstance(value, str):
+                continue
+            secrets = set()
+            for secret in sensitive:
+                if secret:
+                    secrets.update((secret, quote(secret, safe=""), quote_plus(secret),
+                                    base64.b64encode(secret.encode()).decode()))
+            for secret in sorted(secrets, key=len, reverse=True):
+                value = re.sub(re.escape(secret), "[redacted]", value, flags=re.IGNORECASE)
+            value = re.sub(r"https?://[^\s<>\"']+", "[redacted URL]", value,
+                           flags=re.IGNORECASE)
+            value = re.sub(r"https?%3a%2f%2f[^\s<>\"']+", "[redacted URL]", value,
+                           flags=re.IGNORECASE)
+            value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
+            value = "".join(c for c in value if c.isprintable() or c.isspace())
+            value = " ".join(value.split())[:240]
+            fields.append(f"{key}={value}")
+        return ": " + "; ".join(fields) if fields else ""
 
     def _json(self, method, resource, **kwargs):
+        sensitive = self._secrets + tuple(kwargs.pop("_sensitive", ()))
+        context = {"grid": "grid", "fileop": "fileop",
+                   "tftpfiledir": "listing (tftpfiledir)"}.get(resource, "WAPI resource")
+        response = None
         try:
             response = self._connection().request(
                 method, f"{self._gift.url}/{resource}", **kwargs)
-            self._status(response)
+            self._status(response, context, sensitive)
             if not response.content:
                 return None
             data = response.json()
             if isinstance(data, dict) and any(k in data for k in ("Error", "error")):
-                raise NiosError("Appliance reported a WAPI error.")
+                raise NiosError(f"{context}: WAPI error (HTTP {response.status_code})"
+                                f"{self._error_detail(response, sensitive)}.")
             return data
-        except (httpx.HTTPError, ValueError):
-            raise NiosError("Appliance request failed or returned invalid JSON.") from None
+        except httpx.TimeoutException:
+            raise NiosError(f"{context}: request timed out.") from None
+        except httpx.HTTPError:
+            raise NiosError(f"{context}: transport failure.") from None
+        except ValueError:
+            if response is None:
+                raise NiosError(f"{context}: request could not be constructed.") from None
+            raise NiosError(f"{context}: invalid JSON (HTTP {response.status_code}).") from None
 
-    def _fileop(self, function, payload):
-        return self._json("POST", "fileop", params={"_function": function}, json=payload)
+    def _fileop(self, function, payload, sensitive=()):
+        return self._json("POST", "fileop", params={"_function": function}, json=payload,
+                          _sensitive=sensitive)
 
     def list_files(self, directory: str = "/") -> list[RemoteFile]:
         directory = _path(directory)
@@ -199,19 +250,32 @@ class NiosClient:
             raise NiosError("A destination file name is required.")
         if not Path(local_path).is_file():
             raise NiosError("Upload source must be a regular file.")
-        if any(f.name == remote.name for f in self.list_files(str(remote.parent))):
-            raise NiosError("Remote destination already exists; choose a new name.")
+        phase = "preflight"
+        sensitive = self._secrets
         try:
+            if any(f.name == remote.name for f in self.list_files(str(remote.parent))):
+                raise NiosError("Remote destination already exists; choose a new name.")
             with Path(local_path).open("rb") as source:
+                phase = "uploadinit"
                 url, token = self._transfer(self._fileop("uploadinit", {"filename": remote.name}))
+                sensitive = self._secrets + (str(url), token)
+                phase = "multipart transfer"
                 response = self._connection().post(
                     url, data={"name": remote.name},
                     files={"filedata": (remote.name, source, "application/octet-stream")})
-                self._status(response)
+                self._status(response, "transfer", sensitive)
+                phase = "setfiledest"
                 self._fileop("setfiledest", {"token": token, "type": "TFTP_FILE",
-                                            "dest_path": str(remote), "extract": False})
-        except (OSError, httpx.HTTPError):
-            raise NiosError("Upload failed; check the source file and appliance connectivity.") from None
+                                            "dest_path": str(remote), "extract": False},
+                             sensitive=sensitive)
+        except NiosError as exc:
+            raise NiosError(f"Upload {phase}: {exc}") from None
+        except httpx.TimeoutException:
+            raise NiosError(f"Upload {phase}: request timed out.") from None
+        except httpx.HTTPError:
+            raise NiosError(f"Upload {phase}: transport failure.") from None
+        except OSError:
+            raise NiosError(f"Upload {phase}: source file could not be read.") from None
 
     def download(self, remote_path, local_path) -> None:
         _path(remote_path)
@@ -246,12 +310,12 @@ class NiosClient:
             with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".nios-", delete=False) as out:
                 temporary = Path(out.name)
                 with self._connection().stream("GET", url) as response:
-                    self._status(response)
+                    self._status(response, "artifact transfer", self._secrets + (str(url), token))
                     for chunk in response.iter_bytes():
                         out.write(chunk)
                 out.flush()
                 os.fsync(out.fileno())
-            self._fileop("downloadcomplete", {"token": token})
+            self._fileop("downloadcomplete", {"token": token}, sensitive=(str(url), token))
             # link is atomic and refuses an existing destination, including symlinks.
             os.link(temporary, destination)
         except (OSError, httpx.HTTPError):

@@ -179,7 +179,7 @@ documented as retrieving arbitrary distribution-file bytes.
 | --- | --- |
 | Certificate verification fails | Check the appliance hostname and certificate chain; supply a verified PEM CA bundle. Use `--insecure` only in an explicitly approved lab. |
 | Connection or transfer times out | Check routing, HTTPS access, appliance load, and WAPI permissions. The default request timeout is 30 seconds; long-running artifact generation may exceed it. |
-| HTTP error | Verify the selected WAPI version, account permissions, and requested object's availability. Errors are sanitized rather than dumping raw responses or transfer tokens. |
+| HTTP error | Note the failing stage and any sanitized WAPI error code/message. Verify the selected WAPI version, account permissions, and requested object's availability. Raw responses, transfer URLs, and transfer tokens are not dumped. |
 | Destination already exists | Choose another local or remote filename. The app does not delete or replace the existing file. |
 | Existing-file download is unavailable | This is the documented implementation limitation above, not a reason to enable another protocol automatically. |
 | Upload finalization fails | Refresh the directory before retrying. A timeout can leave the final state uncertain; uploads are not automatically retried. |
@@ -188,6 +188,22 @@ documented as retrieving arbitrary distribution-file bytes.
 Disconnecting closes the local session. Remote appliance authentication cookies
 remain governed by NIOS session expiration; this implementation does not issue
 an explicit WAPI logout request.
+
+### Diagnosing an upload HTTP 400
+
+An HTTP 400 alone does not identify the cause. Upload errors distinguish:
+
+- **preflight/listing:** checking whether the remote destination already exists;
+- **uploadinit:** asking WAPI to initialize a transfer;
+- **multipart transfer:** sending the file to the returned HTTPS URL;
+- **setfiledest:** placing the transferred file in the distribution directory.
+
+When the appliance returns a structured WAPI error, the message includes its
+sanitized `code` and `text` fields. Non-JSON error pages are not dumped. Preserve
+the stage, status, and sanitized message when reporting a failure; do not enable
+raw HTTP tracing or share credentials, tokens, response bodies, or packet-capture
+contents. Request-format changes should be based on that evidence rather than
+guessing from the HTTP status.
 
 ## Verification
 
