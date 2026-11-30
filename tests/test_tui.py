@@ -111,11 +111,18 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                 app.cmd_connect(["nios-lab.example", "operator", "--insecure"])
                 await pilot.pause()
                 dialog = app.screen
-                dialog.query_one("#password").value = "lab-secret"
-                await pilot.click("#connect")
+                password_input = dialog.query_one("#password")
+                password_input.value = "lab-secret"
+                password_input.focus()
+                with patch.object(app, "cmd_help") as command_handler:
+                    await pilot.press("enter")
+                    command_handler.assert_not_called()
                 await self.wait_until(
                     lambda: "INSECURE TLS" in app.screen.query_one("#gridinfo").render().plain
                 )
+                fake_client.connect.assert_called_with("operator", "lab-secret")
+                self.assertEqual(app.screen.query_one("#cmd").value, "")
+                self.assertNotIn("lab-secret", app.screen.query_one("#cmd").history)
                 panel = app.screen.query_one("#gridinfo")
                 rendered = panel.render().plain.splitlines()
                 content_lines = [line for line in rendered if line.strip()]
@@ -134,6 +141,25 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                 await self.wait_until(lambda: fake_client.disconnect.called)
                 activity = repr(app.screen.query_one("#activity").lines)
                 self.assertNotIn("lab-secret", activity)
+
+    async def test_command_history_navigation_and_deduplication(self) -> None:
+        app = NiosFileManager()
+        async with app.run_test(size=(100, 30)) as pilot:
+            command = app.screen.query_one("#cmd")
+            await pilot.press(*list("/help"), "enter")
+            await pilot.press(*list("/disconnect"), "enter")
+            await pilot.press(*list("/draft"))
+            await pilot.press("up")
+            self.assertEqual(command.value, "/disconnect")
+            await pilot.press("up")
+            self.assertEqual(command.value, "/help")
+            await pilot.press("up")
+            self.assertEqual(command.value, "/help")
+            await pilot.press("down")
+            self.assertEqual(command.value, "/disconnect")
+            await pilot.press("down")
+            self.assertEqual(command.value, "/draft")
+            self.assertEqual(command.history, ["/help", "/disconnect"])
 
 
 if __name__ == "__main__":

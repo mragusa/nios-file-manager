@@ -62,10 +62,14 @@ status. The lower-right area contains activity and command entry.
 - **Up / Down:** select a file-table row.
 - **Enter on a directory:** open it.
 - **Ctrl+L:** focus command entry.
+- **Up / Down in command entry:** recall earlier commands, move forward through
+  history, and restore the draft that was present before browsing history.
 - **d:** toggle theme when the command field is not consuming text.
 
 Use a terminal at least 80 columns by 24 rows. Shell-style quoting supports paths
 containing spaces. Commands are interpreted by the application, not a shell.
+History keeps up to 100 recognized commands in memory only, collapsing consecutive
+duplicates. Masked password-dialog input is excluded.
 
 ## Commands
 
@@ -76,7 +80,10 @@ containing spaces. Commands are interpreted by the application, not a shell.
 /connect grid.example.net admin --wapi-version 2.13 --ca-bundle "/path/to/trusted-ca.pem"
 ```
 
-Enter the password in the masked dialog, not in the command itself. Credentials
+Enter the password in the masked dialog and press **Enter** (or select
+**Connect**). Password submission is handled inside the dialog, never as a
+command or activity-panel entry. Use **Escape** or **Cancel** to discard it.
+Enter the password only in that masked field, not in the command itself. Credentials
 are held in memory for the session and are not saved to disk by the application.
 Do not include passwords in screenshots, issue reports, or terminal transcripts.
 

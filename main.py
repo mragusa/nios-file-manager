@@ -9,12 +9,56 @@ from pathlib import Path
 from typing import Any
 
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label, RichLog, Static
 
 from nios_client import GridInfo, NiosClient, RemoteFile
+
+
+class CommandInput(Input):
+    """Command field with bounded, in-memory command history."""
+
+    BINDINGS = [
+        Binding("up", "history_older", "Previous command", show=False, priority=True),
+        Binding("down", "history_newer", "Next command", show=False, priority=True),
+    ]
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.history: list[str] = []
+        self.history_index: int | None = None
+        self.history_draft = ""
+
+    def remember(self, command: str) -> None:
+        if not self.history or self.history[-1] != command:
+            self.history.append(command)
+            del self.history[:-100]
+        self.history_index = None
+
+    def action_history_older(self) -> None:
+        if not self.history:
+            return
+        if self.history_index is None:
+            self.history_draft = self.value
+            self.history_index = len(self.history) - 1
+        else:
+            self.history_index = max(0, self.history_index - 1)
+        self.value = self.history[self.history_index]
+        self.cursor_position = len(self.value)
+
+    def action_history_newer(self) -> None:
+        if self.history_index is None:
+            return
+        if self.history_index < len(self.history) - 1:
+            self.history_index += 1
+            self.value = self.history[self.history_index]
+        else:
+            self.history_index = None
+            self.value = self.history_draft
+        self.cursor_position = len(self.value)
 
 
 class ConnectDialog(ModalScreen[tuple[str, str, str] | None]):
@@ -44,23 +88,38 @@ class ConnectDialog(ModalScreen[tuple[str, str, str] | None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
-            self.query_one("#password", Input).value = ""
-            self.dismiss(None)
+            self._cancel()
         elif event.button.id == "connect":
-            host = self.query_one("#host", Input).value.strip()
-            username = self.query_one("#username", Input).value.strip()
-            password = self.query_one("#password", Input).value
-            self.query_one("#password", Input).value = ""
-            if host and username and password:
-                self.dismiss((host, username, password))
-            else:
-                self.notify("Host, username, and password are required.", severity="error")
-                self.dismiss(None)
+            self._submit()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        fields = {"host": "#username", "username": "#password"}
+        if event.input.id in fields:
+            self.query_one(fields[event.input.id], Input).focus()
+        elif event.input.id == "password":
+            self._submit()
+
+    def _submit(self) -> None:
+        host_input = self.query_one("#host", Input)
+        username_input = self.query_one("#username", Input)
+        password_input = self.query_one("#password", Input)
+        host = host_input.value.strip()
+        username = username_input.value.strip()
+        password = password_input.value
+        password_input.value = ""
+        if host and username and password:
+            self.dismiss((host, username, password))
+        else:
+            self.notify("Host, username, and password are required.", severity="error")
+
+    def _cancel(self) -> None:
+        self.query_one("#password", Input).value = ""
+        self.dismiss(None)
 
     def on_key(self, event) -> None:
         if event.key == "escape":
-            self.query_one("#password", Input).value = ""
-            self.dismiss(None)
+            self._cancel()
 
 
 class OperationCompleted(Message):
@@ -99,7 +158,7 @@ class NiosFileManager(App):
                 yield Static("GRID STATUS\n\nNot connected\n\nUse /connect to begin.", id="gridinfo")
                 yield Static("ACTIVITY", id="activity-title")
                 yield RichLog(id="activity", wrap=True, markup=False)
-                yield Input(placeholder="/help  ·  Enter a command", id="cmd")
+                yield CommandInput(placeholder="/help  ·  Enter a command", id="cmd")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -140,6 +199,9 @@ class NiosFileManager(App):
         self.log_line(f"✓ {value}" if error is None else f"Error: {error}")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "cmd":
+            event.stop()
+            return
         raw = event.value.strip()
         event.input.value = ""
         if not raw:
@@ -158,6 +220,8 @@ class NiosFileManager(App):
         if handler is None:
             self.log_line(f"Unknown command: /{cmd} · try /help")
         else:
+            command_input = self.query_one("#cmd", CommandInput)
+            command_input.remember(raw)
             handler(args)
 
     def cmd_help(self, args: list[str]) -> None:
@@ -218,7 +282,7 @@ class NiosFileManager(App):
                 raise
         def done(value: Any, error: Exception | None) -> None:
             if error:
-                self._finish(None, error)
+                self._finish(None, RuntimeError(str(error).replace(password, "[redacted]")))
                 return
             self.client, self.grid = value
             self._update_grid(value[1], insecure)
