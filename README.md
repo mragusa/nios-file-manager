@@ -1,9 +1,9 @@
 # NIOS File Manager
 
-A command-driven **Textual TUI** for Infoblox **NIOS WAPI**. Browse the Grid's
-file-distribution directory, upload files, and request supported WAPI-generated
-downloads. This is an early implementation, not a general-purpose appliance
-filesystem browser.
+A command-driven **Textual TUI** for Infoblox **NIOS**. Use **WAPI over HTTPS**
+to browse the Grid's file-distribution directory, upload files, and request
+generated artifacts. Download existing distribution files through the appliance's
+**unauthenticated HTTP File Distribution** service.
 
 ## Features and limitations
 
@@ -13,23 +13,26 @@ filesystem browser.
 - Masked password prompt, configurable WAPI version, verified TLS by default,
   and an explicit insecure option for approved lab testing.
 - Background network operations keep the interface responsive.
-- Streaming uploads and generated downloads, bounded request timeouts,
+- Streaming uploads, HTTP file downloads, and generated WAPI downloads; bounded request timeouts,
   pagination, error reporting, and refusal to overwrite existing destinations.
 - No archive extraction, file deletion command, service reconfiguration, or
   credential persistence.
 
-**Important: downloading an existing file-distribution entry through WAPI is
-not implemented.** The reviewed WAPI 2.13.7 reference does not establish an
-operation that returns its contents. `/download` reports this limitation rather
-than using HTTP file distribution, FTP, TFTP, or an invented WAPI endpoint.
-This means an uploaded ZIP cannot currently be downloaded again through this
-application. Generated WAPI downloads are a separate, supported workflow.
+**Transport distinction:** existing-file `/download` requests use HTTP File
+Distribution, not WAPI. The reviewed WAPI reference and lab appliance's exposed
+`fileop` schema do not establish retrieval of arbitrary distribution-file contents.
+Generated WAPI downloads remain a separate HTTPS workflow. HTTP traffic is
+unencrypted; use this feature only on an appropriate trusted network.
 
 ## Requirements and installation
 
 - Python **3.14+**, matching `pyproject.toml` and `.python-version`.
 - HTTPS reachability to the Grid Manager and permission to use WAPI and the
   requested file operations.
+- For existing-file downloads: HTTP File Distribution enabled on the appliance,
+  TCP port 80 reachable from the client, and appliance ACLs permitting access.
+  The HTTP service uses the connected host's address; no separate member or
+  distribution-port setting is currently exposed.
 - A compatible appliance/WAPI release. The default WAPI version is **2.13**;
   configure another supported version when connecting. Compatibility with all
   NIOS releases has not been established.
@@ -153,17 +156,41 @@ is reported as failed; temporary appliance data may remain subject to NIOS
 cleanup. Authentication is not sent to a different host or port, or through
 redirects.
 
-### Existing distribution entries
+### Download existing distribution files over HTTP
 
 ```text
+/download /test.cap --output "/Users/mragusa/test.cap"
 /download /boot/config.cfg "./config.cfg"
+/download --output "./selected-file.bin"
+/download
 ```
 
-The command is reserved for downloading an existing distribution file but
-currently reports `UnsupportedOperation`. Selecting a file does not establish a
-WAPI content-download capability. `fileop read` exports WAPI object data, and
-`get_file_url` retrieves the URL associated with a `fileop read` task; neither is
-documented as retrieving arbitrary distribution-file bytes.
+For a connection to `10.113.21.71`, `/test.cap` is fetched from:
+
+```text
+http://10.113.21.71/test.cap
+```
+
+The positional destination form remains supported. Omit the remote path to use
+the selected file-table entry; omit the destination to save under the remote
+basename in the current working directory. Invalid or ambiguous options are
+rejected. Existing local files and symlinks are never overwritten, and the parent
+directory must exist.
+
+HTTP retrieval uses a **separate client**, with no WAPI authentication, cookies,
+or transfer tokens. Access is determined by the appliance's HTTP distribution
+ACLs. The application does not change these ACLs or enable the service itself.
+Redirects are refused; no alternate service or protocol is tried automatically.
+`--insecure` affects WAPI TLS verification only; HTTP has no TLS to verify.
+
+Downloads stream into a temporary sibling file and are published without replacing
+an existing destination only after a successful transfer. Partial local files
+are removed on failure. Sensitive capture/configuration files should be stored
+in an appropriately protected directory.
+
+`fileop read` exports WAPI object data, and `get_file_url` retrieves the URL
+associated with a `fileop read` task; neither is used as a substitute for
+distribution-file bytes.
 
 ### Session and help
 
@@ -181,7 +208,7 @@ documented as retrieving arbitrary distribution-file bytes.
 | Connection or transfer times out | Check routing, HTTPS access, appliance load, and WAPI permissions. The default request timeout is 30 seconds; long-running artifact generation may exceed it. |
 | HTTP error | Note the failing stage and any sanitized WAPI error code/message. Verify the selected WAPI version, account permissions, and requested object's availability. Raw responses, transfer URLs, and transfer tokens are not dumped. |
 | Destination already exists | Choose another local or remote filename. The app does not delete or replace the existing file. |
-| Existing-file download is unavailable | This is the documented implementation limitation above, not a reason to enable another protocol automatically. |
+| HTTP file download returns 403/404 or cannot connect | Check HTTP File Distribution, its client ACLs, LAN reachability on port 80, and the exact remote path. WAPI login success alone does not establish HTTP-service access. Redirects are not followed. |
 | Upload finalization fails | Refresh the directory before retrying. A timeout can leave the final state uncertain; uploads are not automatically retried. |
 | No generated artifact appears | Check the destination directory, selected member, and appliance permissions. Very large exports can exceed resource or timeout limits. |
 
@@ -228,18 +255,32 @@ pagination, malformed responses, path and transfer-URL validation, safe download
 publication, and headless TUI interactions. Mocked tests do not prove live
 appliance compatibility.
 
-### Explicit lab upload test
+### Credential-free live HTTP check
+
+To verify the existing lab `/test.cap` against a local fixture without uploading
+or deleting appliance files:
+
+```sh
+NIOS_HTTP_LIVE_TEST=1 NIOS_HOST=10.113.21.71 \
+NIOS_REMOTE_FILE=/test.cap NIOS_TEST_FILE="$PWD/test-dns-capture.cap" \
+.venv/bin/python -m unittest discover -s tests -p test_live.py -v
+```
+
+The named local fixture must exist. No WAPI login is performed by this test;
+it downloads into a temporary directory and compares file size and SHA-256.
+
+### Explicit lab upload/download round-trip test
 
 `tests/test_live.py` is skipped unless `NIOS_LIVE_TEST=1`. When opted in, it:
 
 1. Connects to the explicitly configured lab.
-2. Uploads the project's `test.zip` under a UUID-based remote name.
+2. Uploads the project's `test.zip` (or explicit `NIOS_TEST_FILE`) under a UUID-based remote name.
 3. Checks that the uploaded file appears in the listing.
-4. Confirms the current distribution-download capability limitation.
+4. Downloads the copy through unauthenticated HTTP and verifies its SHA-256.
 5. Deletes **only** that uniquely named test copy and verifies its absence.
 6. Checks that the local fixture's SHA-256 checksum is unchanged.
 
-**It does not validate a successful file-content download round trip.**
+This test requires HTTP File Distribution and appropriate ACLs in addition to WAPI.
 It performs real upload and delete operations and must not target production.
 Cleanup is attempted after upload failure too; network failure may prevent
 cleanup, in which case inspect the lab for the UUID-named test file.
@@ -254,6 +295,8 @@ export NIOS_USERNAME=admin
 export NIOS_WAPI_VERSION=2.13
 export NIOS_LIVE_TEST=1
 export NIOS_INSECURE=1  # Approved non-production lab ONLY.
+# Optional when the default test.zip fixture is unavailable:
+# export NIOS_TEST_FILE="/absolute/path/to/approved-test-file"
 read -s "NIOS_PASSWORD?Lab password: "; printf '\n'
 export NIOS_PASSWORD
 .venv/bin/python -m unittest discover -s tests -p test_live.py -v
@@ -267,7 +310,7 @@ contents have been reviewed and inclusion has been explicitly authorized.
 
 - `main.py`: Textual application and slash-command handling.
 - `nios_file_manager.tcss`: terminal layout and styling.
-- `nios_client.py`: WAPI connection, browsing, uploads, and generated downloads.
+- `nios_client.py`: WAPI operations and isolated unauthenticated HTTP file downloads.
 - `tests/`: offline client/TUI tests and opt-in live lab test.
 
 ## References

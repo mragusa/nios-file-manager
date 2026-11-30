@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import httpx
 
-from nios_client import NiosClient, NiosError, UnsupportedOperation
+from nios_client import NiosClient, NiosError
 
 
 class ClientTests(unittest.TestCase):
@@ -95,8 +95,105 @@ class ClientTests(unittest.TestCase):
         for path in ("/../x", "/a/./b", "/%2e%2e/x", "relative", "/a\\b"):
             with self.assertRaises(NiosError):
                 client.list_files(path)
-        with self.assertRaises(UnsupportedOperation):
-            client.download("/file", "local")
+        for path in ("/../x", "/%2f/x", "/a?b", "/a#b", "relative", "/"):
+            with self.assertRaises(NiosError):
+                client.download(path, "local")
+
+    def download_transport(self, handler):
+        original = httpx.Client
+        return patch("nios_client.httpx.Client", side_effect=lambda **kw: original(
+            transport=httpx.MockTransport(handler), **kw))
+
+    def test_http_download_isolated_and_byte_identical(self):
+        client = self.client(lambda r: self.fail("WAPI must not be used"))
+        client._gift.conn.cookies.set("session", "private")
+        client._gift.conn.headers["X-WAPI-Token"] = "private"
+        client._origin = httpx.URL("https://grid.example:8443")
+        calls = []
+        content = bytes(range(256)) * 300
+        def handler(request):
+            calls.append(request)
+            self.assertEqual(str(request.url), "http://grid.example/nested/a%20b.cap")
+            for header in ("authorization", "cookie", "x-wapi-token"):
+                self.assertNotIn(header, request.headers)
+            return httpx.Response(200, content=content)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "capture"
+            with self.download_transport(handler) as factory:
+                client.download("/nested/a b.cap", target)
+            self.assertEqual(target.read_bytes(), content)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(Path(directory).iterdir()), [target])
+            self.assertEqual(factory.call_args.kwargs, {
+                "auth": None, "cookies": None, "trust_env": False,
+                "follow_redirects": False, "timeout": client.timeout})
+        self.assertEqual(len(calls), 1)
+
+    def test_http_download_status_and_redirect_cleanup(self):
+        client = self.client(lambda r: self.fail("WAPI must not be used"))
+        for status in (302, 401, 404, 500):
+            calls = []
+            def handler(request):
+                calls.append(request)
+                return httpx.Response(status, text="<html>private body</html>",
+                                      headers={"location": "http://foreign.example/"})
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                with self.download_transport(handler):
+                    with self.assertRaisesRegex(NiosError, str(status)) as caught:
+                        client.download("/test.cap", Path(directory) / "out")
+                self.assertNotIn("private body", str(caught.exception))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_http_download_partial_failure_cleanup(self):
+        class BrokenStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"partial"
+                raise httpx.ReadError("private transport detail")
+        client = self.client(lambda r: self.fail("WAPI must not be used"))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.download_transport(lambda r: httpx.Response(200, stream=BrokenStream())):
+                with self.assertRaises(NiosError) as caught:
+                    client.download("/test.cap", Path(directory) / "out")
+            self.assertNotIn("private transport detail", str(caught.exception))
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_http_download_refuses_existing_and_symlink(self):
+        client = self.client(lambda r: self.fail("No request expected"))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.write_bytes(b"original")
+            link = Path(directory) / "link"
+            link.symlink_to(source)
+            broken = Path(directory) / "broken"
+            broken.symlink_to(Path(directory) / "absent")
+            with patch("nios_client.httpx.Client") as factory:
+                for destination in (source, link, broken):
+                    with self.assertRaises(NiosError):
+                        client.download("/test.cap", destination)
+                with self.assertRaises(NiosError):
+                    client.download("/test.cap", Path(directory) / "missing" / "out")
+                factory.assert_not_called()
+            self.assertEqual(source.read_bytes(), b"original")
+
+    def test_http_download_without_wapi_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "out"
+            with self.download_transport(lambda r: httpx.Response(200, content=b"public")):
+                NiosClient("grid.example").download("/test.cap", target)
+            self.assertEqual(target.read_bytes(), b"public")
+
+    def test_http_download_publication_does_not_overwrite_racing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "out"
+            def handler(request):
+                target.write_bytes(b"concurrent file")
+                return httpx.Response(200, content=b"download")
+            with self.download_transport(handler):
+                with self.assertRaises(NiosError):
+                    NiosClient("grid.example").download("/test.cap", target)
+            self.assertEqual(target.read_bytes(), b"concurrent file")
+            self.assertEqual(list(Path(directory).iterdir()), [target])
 
     def test_upload_sequence(self):
         calls = []

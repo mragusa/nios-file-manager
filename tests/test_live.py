@@ -3,17 +3,20 @@
 import hashlib
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from uuid import uuid4
 
-from nios_client import NiosClient, UnsupportedOperation
+from nios_client import NiosClient
 
 
 @unittest.skipUnless(os.environ.get("NIOS_LIVE_TEST") == "1", "Lab writes require explicit opt-in.")
 class LiveLabTests(unittest.TestCase):
-    def test_fixture_upload_listing_and_cleanup(self):
-        fixture = Path(__file__).resolve().parents[1] / "test.zip"
-        self.assertTrue(fixture.is_file(), "Project test.zip is required.")
+    def test_fixture_upload_http_roundtrip_and_cleanup(self):
+        fixture = Path(os.environ.get(
+            "NIOS_TEST_FILE", str(Path(__file__).resolve().parents[1] / "test.zip")
+        ))
+        self.assertTrue(fixture.is_file(), "Supply test.zip or an explicit NIOS_TEST_FILE.")
         password = os.environ.get("NIOS_PASSWORD")
         self.assertTrue(password, "Supply NIOS_PASSWORD securely.")
         with fixture.open("rb") as source:
@@ -24,7 +27,7 @@ class LiveLabTests(unittest.TestCase):
             ca_bundle=os.environ.get("NIOS_CA_BUNDLE"),
             insecure=os.environ.get("NIOS_INSECURE") == "1",
         )
-        remote_name = f"nios-file-manager-test-{uuid4().hex}.zip"
+        remote_name = f"nios-file-manager-test-{uuid4().hex}{fixture.suffix}"
         remote_path = "/" + remote_name
         try:
             client.connect(os.environ.get("NIOS_USERNAME", "admin"), password)
@@ -34,9 +37,13 @@ class LiveLabTests(unittest.TestCase):
                 matches = [f for f in client.list_files("/") if f.name == remote_name]
                 self.assertEqual(len(matches), 1)
                 self.assertEqual(matches[0].type, "FILE")
-                # This is a capability assertion, NOT a successful byte-download test.
-                with self.assertRaises(UnsupportedOperation):
-                    client.download(remote_path, fixture.with_name("test-downloaded.zip"))
+                with tempfile.TemporaryDirectory(dir=os.environ.get("NIOS_TEST_TEMP")) as directory:
+                    downloaded = Path(directory) / fixture.name
+                    client.download(remote_path, downloaded)
+                    with downloaded.open("rb") as result:
+                        self.assertEqual(
+                            hashlib.file_digest(result, "sha256").hexdigest(), original_hash
+                        )
             finally:
                 # Only this test's UUID-named file is eligible for removal, even if
                 # an upload timed out after the appliance accepted its final stage.
@@ -56,6 +63,25 @@ class LiveLabTests(unittest.TestCase):
             client.disconnect()
         with fixture.open("rb") as source:
             self.assertEqual(hashlib.file_digest(source, "sha256").hexdigest(), original_hash)
+
+
+@unittest.skipUnless(
+    os.environ.get("NIOS_HTTP_LIVE_TEST") == "1", "HTTP retrieval requires explicit opt-in."
+)
+class LiveHttpDownloadTests(unittest.TestCase):
+    def test_existing_file_matches_fixture_without_credentials(self):
+        fixture = Path(os.environ["NIOS_TEST_FILE"])
+        with fixture.open("rb") as source:
+            expected = hashlib.file_digest(source, "sha256").hexdigest()
+        client = NiosClient(os.environ["NIOS_HOST"])
+        with tempfile.TemporaryDirectory(dir=os.environ.get("NIOS_TEST_TEMP")) as directory:
+            downloaded = Path(directory) / "downloaded.bin"
+            # No connect call: HTTP distribution does not use WAPI credentials.
+            client.download(os.environ.get("NIOS_REMOTE_FILE", "/test.cap"), downloaded)
+            with downloaded.open("rb") as result:
+                self.assertEqual(hashlib.file_digest(result, "sha256").hexdigest(), expected)
+            self.assertEqual(downloaded.stat().st_size, fixture.stat().st_size)
+            self.assertIsNone(client._gift.conn)
 
 
 if __name__ == "__main__":

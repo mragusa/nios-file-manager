@@ -267,7 +267,8 @@ class NiosFileManager(App):
             "          [--insecure] (disables certificate checks; lab use only)\n"
             " /list [directory] (use /list / to return to root)\n"
             " /upload LOCAL [REMOTE]\n"
-            " /download [REMOTE [LOCAL]] | --artifact backup|logs|support --output PATH\n"
+            " /download [REMOTE [LOCAL]] [--output PATH] (existing files: HTTP distribution)\n"
+            " /download --artifact backup|logs|support --output PATH (generated: WAPI)\n"
             " /disconnect   /help   /quit"
         )
 
@@ -526,8 +527,35 @@ class NiosFileManager(App):
                 ),
             )
             return
-        if args:
-            remote = args[0]
+        positional: list[str] = []
+        output: str | None = None
+        index = 0
+        while index < len(args):
+            argument = args[index]
+            if argument == "--output":
+                if (
+                    output is not None
+                    or index + 1 >= len(args)
+                    or not args[index + 1]
+                    or args[index + 1].startswith("-")
+                ):
+                    self.log_line("Specify --output PATH exactly once.")
+                    return
+                output = args[index + 1]
+                index += 2
+            elif argument.startswith("-"):
+                self.log_line(f"Unknown download option: {argument}")
+                return
+            else:
+                positional.append(argument)
+                index += 1
+        if len(positional) > 2 or (output is not None and len(positional) > 1):
+            self.log_line(
+                "Usage: /download [REMOTE [LOCAL]] or /download [REMOTE] --output PATH."
+            )
+            return
+        if positional:
+            remote = positional[0]
         else:
             table = self.query_one("#files", DataTable)
             keys = list(table.rows)
@@ -542,7 +570,11 @@ class NiosFileManager(App):
                 )
                 return
             remote = selected.full_path
-        local = Path(args[1] if len(args) > 1 else Path(remote).name).expanduser()
+        local = Path(
+            output if output is not None else (
+                positional[1] if len(positional) > 1 else Path(remote).name
+            )
+        ).expanduser()
         client = self.client
         if local.exists():
             self.log_line(
@@ -550,7 +582,7 @@ class NiosFileManager(App):
             )
             return
         self._dispatch(
-            f"Downloading {remote}",
+            f"Downloading {remote} via unauthenticated HTTP (unencrypted)",
             lambda: client.download(remote, str(local)),
             self._finish,
             self.generation,

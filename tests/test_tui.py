@@ -77,6 +77,56 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(completed[-1][0], None)
             self.assertIsInstance(completed[-1][1], ValueError)
 
+    async def test_download_file_arguments_and_selection(self) -> None:
+        app = NiosFileManager()
+        async with app.run_test(size=(100, 30)):
+            client = Mock()
+            app.client = client
+            selected = RemoteFile("test.cap", "/", "FILE", None, "capture-ref")
+            app.files = [selected]
+            table = app.screen.query_one("#files")
+            table.add_row("test.cap", "", "", key=selected.full_path)
+            cases = [
+                (["/test.cap", "--output", "/Users/mragusa/test.cap"],
+                 "/test.cap", "/Users/mragusa/test.cap"),
+                (["/test.cap", "/Users/mragusa/test.cap"],
+                 "/test.cap", "/Users/mragusa/test.cap"),
+                (["--output", "/Users/mragusa/test.cap"],
+                 "/test.cap", "/Users/mragusa/test.cap"),
+                ([], "/test.cap", "test.cap"),
+                (["/test.cap"], "/test.cap", "test.cap"),
+            ]
+            for args, remote, local in cases:
+                with self.subTest(args=args), patch.object(app, "_dispatch") as dispatch:
+                    app.cmd_download(args)
+                    dispatch.assert_called_once()
+                    self.assertEqual(
+                        dispatch.call_args.args[0],
+                        f"Downloading {remote} via unauthenticated HTTP (unencrypted)",
+                    )
+                    dispatch.call_args.args[1]()
+                    client.download.assert_called_once_with(remote, local)
+                    client.reset_mock()
+
+    async def test_download_rejects_invalid_arguments(self) -> None:
+        app = NiosFileManager()
+        async with app.run_test(size=(100, 30)):
+            app.client = Mock()
+            for args in [
+                ["--output"], ["/test.cap", "--output"],
+                ["--output", "--unknown"], ["/test.cap", "--unknown"],
+                ["/test.cap", "local.cap", "extra.cap"],
+                ["/test.cap", "local.cap", "--output", "other.cap"],
+                ["--output", "one.cap", "--output", "two.cap"],
+                ["--output", ""],
+            ]:
+                with self.subTest(args=args), patch.object(app, "_dispatch") as dispatch:
+                    with patch.object(app, "log_line") as log:
+                        app.cmd_download(args)
+                    dispatch.assert_not_called()
+                    log.assert_called_once()
+            app.client.download.assert_not_called()
+
     async def test_background_worker_success_and_failure(self) -> None:
         app = NiosFileManager()
         async with app.run_test(size=(100, 30)):

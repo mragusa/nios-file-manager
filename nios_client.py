@@ -278,10 +278,40 @@ class NiosClient:
             raise NiosError(f"Upload {phase}: source file could not be read.") from None
 
     def download(self, remote_path, local_path) -> None:
-        _path(remote_path)
-        raise UnsupportedOperation(
-            "No supported retrieval operation has been verified for existing distribution files. "
-            "No alternate protocol is used.")
+        """Download via unauthenticated HTTP port 80, independent of the WAPI port."""
+        remote = _path(remote_path)
+        if remote == "/":
+            raise NiosError("A source file name is required.")
+        destination = Path(local_path)
+        if os.path.lexists(destination):
+            raise NiosError("Local destination already exists; choose a new name.")
+        # Never inherit WAPI authentication, cookies, ports, or proxy configuration.
+        url = httpx.URL(scheme="http", host=self._origin.host).copy_with(path=remote)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    dir=destination.parent, prefix=".nios-", delete=False) as out:
+                temporary = Path(out.name)
+                with httpx.Client(auth=None, cookies=None, trust_env=False,
+                                  follow_redirects=False, timeout=self.timeout) as client:
+                    with client.stream("GET", url) as response:
+                        if not 200 <= response.status_code < 300:
+                            raise NiosError(
+                                f"HTTP file download failed (HTTP {response.status_code}).")
+                        for chunk in response.iter_bytes():
+                            out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            # Atomic publication refuses even a destination created during transfer.
+            os.link(temporary, destination)
+        except httpx.TimeoutException:
+            raise NiosError("HTTP file download timed out.") from None
+        except (OSError, httpx.HTTPError):
+            raise NiosError(
+                "HTTP file download failed; no existing destination was overwritten.") from None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def download_artifact(self, kind, local_path, member=None, log_type="SYSLOG") -> None:
         destination = Path(local_path)
