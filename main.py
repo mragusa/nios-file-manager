@@ -1,236 +1,143 @@
 #!/usr/bin/env python3
-
+"""Textual interface for browsing NIOS files."""
 from __future__ import annotations
 
-# from logging import info
 import shlex
-
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Callable
+from pathlib import Path
+from typing import Any
 
-# Textual and Rich Imports
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Footer, Header, RichLog, Static, Input
-from rich.table import Table, Column
-
+from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import OptionList, Button, Label
-from textual.widgets.option_list import Option
+from textual.widgets import Button, DataTable, Footer, Header, Input, Label, RichLog, Static
 
-# from ibx_sdk.logger.ibx_logger import init_logger, increase_log_level
-from ibx_sdk.nios.exceptions import WapiRequestException
-from ibx_sdk.nios.gift import Gift
-
-# TODO: read file for username and password
+from nios_client import GridInfo, NiosClient, RemoteFile
 
 
-class Pane(Static):
-    """Box with Label"""
-
-
-class Output(RichLog):
-    """Show Command Output"""
-
-
-class FilePicker(ModalScreen[dict | None]):
-    DEFAULT_CSS = """
-    FilePicker { align: center middle; }
-    #dialog { width: 80%; height: 80%; border: thick $primary; padding: 1; background: $surface; }
-    #choices { height: 1fr; }
+class ConnectDialog(ModalScreen[tuple[str, str, str] | None]):
+    CSS = """
+    ConnectDialog { align: center middle; }
+    #dialog { width: 64; height: auto; padding: 1 2; border: round $accent; background: $panel; }
+    #dialog Input { margin: 1 0; }
+    #dialog .buttons { height: 3; align-horizontal: right; }
     """
 
-    def __init__(self, files: list[dict]):
+    def __init__(self, host: str, username: str):
         super().__init__()
-        self.files = files
+        self.host, self.username = host, username
 
     def compose(self) -> ComposeResult:
-        # Store the index as the option id so we can map back to the dict
-        yield OptionList(
-            *(
-                Option(f"{name}", id=str(ref))
-                for d in self.files
-                for name, ref in d.items()
-            ),
-            id="choices",
-        )
+        with Vertical(id="dialog"):
+            yield Label("Connect to Grid · password is masked")
+            yield Input(self.host, placeholder="Grid Manager host", id="host")
+            yield Input(self.username, placeholder="Username", id="username")
+            yield Input(placeholder="Password", password=True, id="password")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Connect", variant="primary", id="connect")
 
     def on_mount(self) -> None:
-        self.query_one("#choices", OptionList).focus()
+        self.call_after_refresh(lambda: self.query_one("#password", Input).focus())
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":
+            self.query_one("#password", Input).value = ""
+            self.dismiss(None)
+        elif event.button.id == "connect":
+            host = self.query_one("#host", Input).value.strip()
+            username = self.query_one("#username", Input).value.strip()
+            password = self.query_one("#password", Input).value
+            self.query_one("#password", Input).value = ""
+            if host and username and password:
+                self.dismiss((host, username, password))
+            else:
+                self.notify("Host, username, and password are required.", severity="error")
+                self.dismiss(None)
+
+    def on_key(self, event) -> None:
+        if event.key == "escape":
+            self.query_one("#password", Input).value = ""
             self.dismiss(None)
 
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        ref = event.option_id
-        if ref is None:
-            self.dismiss(None)
-            return
-        selected = next((f for f in self.files if f.get("_ref") == ref), None)
-        self.dismiss(selected)
+
+class OperationCompleted(Message):
+    """Completion delivered through Textual's thread-safe message queue."""
+
+    def __init__(self, callback: Any, value: Any, error: Exception | None,
+                 generation: int | None):
+        super().__init__()
+        self.callback, self.value, self.error = callback, value, error
+        self.generation = generation
 
 
-class NiosfileManager(App):
-    """A Textual app to manage files on NIOS Grids."""
+class NiosFileManager(App):
+    TITLE = "NIOS / FILE MANAGER"
+    SUB_TITLE = "secure WAPI workspace"
+    BINDINGS = [("d", "toggle_dark", "Theme"), ("ctrl+l", "focus_command", "Command")]
+    CSS_PATH = "nios_file_manager.tcss"
 
-    BINDINGS = [("d", "toggle_dark", "Toggle dark mode")]
-    # TODO: Seperate into seperate file
-    CSS = """
-    /* Horizontal already expands to fill the screen (1fr x 1fr). */
-    Horizontal {
-        height: 1fr;
-    }
-
-    Pane {
-        border: solid green;
-        content-align: center middle;
-    }
-    Output {
-        border: solid green;
-        content-align: center middle;
-    }
-
-    /* Left column */
-    #files {
-        width: 3fr;   /* make it narrower/wider by changing the ratio */
-    }
-
-    /* Right column container */
-    #Manager {
-        width: 2fr;   /* right column twice as wide as left */
-    }
-
-    /* Split the right column into top/bottom */
-    #gridinfo {
-        height: 1fr;
-    }
-
-    #command {
-        border: solid green;
-        height: 1fr;
-    }
-    """
+    def __init__(self) -> None:
+        super().__init__()
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nios")
+        self.client: NiosClient | None = None
+        self.generation = 0
+        self.files: list[RemoteFile] = []
+        self.directory = "/"
+        self.grid: GridInfo | None = None
 
     def compose(self) -> ComposeResult:
-        """Create child widgets for the app."""
         yield Header()
-        with Horizontal():
-            yield Output(name="Files", id="files")
-
-            with Vertical(id="Manager"):
-                yield Pane("Grid Information", id="gridinfo")
-                yield Output(name="Command", id="command")
-                with Static():
-                    yield Input(placeholder="Try: help> ", id="cmd")
+        with Horizontal(id="workspace"):
+            with Vertical(id="file-pane"):
+                yield Static("REMOTE FILES  ·  /", id="path-label")
+                yield DataTable(id="files", cursor_type="row")
+                yield Static("↑ ↓ select   Enter open directory   /download uses selection", id="file-hint")
+            with Vertical(id="side-pane"):
+                yield Static("GRID STATUS\n\nNot connected\n\nUse /connect to begin.", id="gridinfo")
+                yield Static("ACTIVITY", id="activity-title")
+                yield RichLog(id="activity", wrap=True, markup=False)
+                yield Input(placeholder="/help  ·  Enter a command", id="cmd")
         yield Footer()
 
     def on_mount(self) -> None:
-        self.wapi: Gift = Gift()
-        self.files_cache: list[dict] = []
+        table = self.query_one("#files", DataTable)
+        table.add_columns("Name", "Type", "Modified")
+        self.query_one("#cmd", Input).focus()
+        self.log_line("Ready. Type /help for commands.")
+
+    def action_focus_command(self) -> None:
         self.query_one("#cmd", Input).focus()
 
-    # Commands for input
-    def cmd_help(self, args: list[str]) -> None:
-        self._set_logs(
-            "Commands:\n"
-            "- help\n"
-            "- connect grid user password\n"
-            "- list - show current files on NIOS grid\n"
-            "- download - download file to local system"
-        )
+    def log_line(self, message: str) -> None:
+        self.query_one("#activity", RichLog).write(message)
 
-    def cmd_connect(self, args: list[str]) -> None:
-        # Expected: connect <grid_mgr> <username> <password>
-        if len(args) != 3:
-            self._set_logs("Usage: connect <grid_mgr> <username> <password>")
+    def _dispatch(self, label: str, operation: Any, done: Any, generation: int | None = None) -> None:
+        self.log_line(f"↻ {label}")
+        future = self.executor.submit(operation)
+
+        def finished(result: Any) -> None:
+            try:
+                value, error = result.result(), None
+            except Exception as exc:
+                value, error = None, exc
+            try:
+                self.post_message(OperationCompleted(done, value, error, generation))
+            except Exception:
+                pass
+        future.add_done_callback(finished)
+
+    def on_operation_completed(self, message: OperationCompleted) -> None:
+        if message.generation is not None and message.generation != self.generation:
+            if isinstance(message.value, tuple) and message.value and isinstance(message.value[0], NiosClient):
+                message.value[0].disconnect()
             return
+        message.callback(message.value, message.error)
 
-        grid_mgr, username, password = args
-
-        # Optional: extra validation
-        if not grid_mgr.strip():
-            self._set_logs("grid_mgr cannot be empty")
-            return
-        if not username.strip() or not password:
-            self._set_logs("Username/password cannot be empty")
-            return
-
-        self.wapi.grid_mgr = grid_mgr
-        self.wapi.wapi_ver = "2.13"
-
-        try:
-            self.wapi.connect(username=username, password=password)
-            self._set_logs(f"Connected to {self.wapi.grid_mgr} as {username}")
-        except WapiRequestException as err:
-            self._set_logs(f"Connect failed: {err}")
-            self._set_grid_info(("Not Connected"))
-            self.wapi = Gift()
-            return
-        self.grid_info()
-
-    def cmd_list(self, args: list[str]) -> None:
-        table = Table(
-            Column(header="Name", justify="center", style="green"),
-            Column(header="Type", justify="center", style="white"),
-            Column(header="Modified Time", justify="center", style="white"),
-            show_header=True,
-            header_style="bold",
-            row_styles=["dim", ""],
-        )
-        current_files = self.wapi.get(
-            "tftpfiledir",
-            params={
-                "directory": "/",
-                "_return_fields": ["name", "type", "last_modify"],
-            },
-        )
-        if current_files.status_code != 200:
-            self._set_files(
-                f"{current_files.status_code} {current_files.json()[0].get("text")}"
-            )
-        else:
-            for f in current_files.json():
-                modify_date = datetime.fromtimestamp(f["last_modify"])
-                table.add_row(f["name"], f["type"], str(modify_date))
-                if f["type"] == "FILE":
-                    self.files_cache.append({f["name"]: f["_ref"]})
-        self._set_files(table)
-
-    def cmd_download(self, args: list[str]) -> None:
-        if not getattr(self, "files_cache", None):
-            self._set_logs("No files loaded yet. Run your list command first.")
-            return
-
-        def _on_picked(self, selected: dict | None) -> None:
-            if selected is None:
-                self._set_logs("[yellow]Cancelled[/yellow]")
-                return
-
-            self._set_logs(
-                f"Selected: [blue]{selected.get('name')}[/blue] ref={selected.get('_ref')}"
-            )
-
-        # TODO: call your real download function here
-        # self.download_file(selected)
-
-        self.push_screen(FilePicker(self.files_cache), _on_picked)
-
-    def grid_info(self) -> None:
-        if self.wapi is None:
-            self._set_grid_info("Not Connected")
-            return
-        infoblox_name = self.wapi.get(
-            "grid", params={"_return_fields": ["name", "service_status"]}
-        )
-        if infoblox_name.status_code != 200:
-            self._set_grid_info(
-                f"{infoblox_name.status_code} {infoblox_name.json()[0].get('code')} {infoblox_name.json()[0].get('text')}"
-            )
-        else:
-            self._set_grid_info(
-                f"Infoblox Grid: {infoblox_name.json()[0].get('name')}\nGrid Master: {self.wapi.grid_mgr}\nService Status: {infoblox_name.json()[0].get('service_status')}\n"
-            )
+    def _finish(self, value: Any, error: Exception | None) -> None:
+        self.log_line(f"✓ {value}" if error is None else f"Error: {error}")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         raw = event.value.strip()
@@ -238,39 +145,261 @@ class NiosfileManager(App):
         if not raw:
             return
         try:
-            parts = shlex.split(raw)
-        except ValueError as e:
-            self._set_logs(f"Parse error: {e}")
+            tokens = shlex.split(raw)
+        except ValueError as exc:
+            self.log_line(f"Parse error: {exc}")
             return
-        cmd, *args = parts
-        commands: dict[str, Callable[[list[str]], None]] = {
-            "help": self.cmd_help,
-            "connect": self.cmd_connect,
-            "list": self.cmd_list,
-            "download": self.cmd_download,
-        }
-        fn = commands.get(cmd.lower())
-        if fn is None:
-            self._set_logs(f"Unknown command: {cmd!r} (try: help)")
+        cmd, *args = tokens
+        cmd = cmd.removeprefix("/").lower()
+        handlers = {"help": self.cmd_help, "connect": self.cmd_connect, "list": self.cmd_list,
+                    "upload": self.cmd_upload, "download": self.cmd_download,
+                    "disconnect": self.cmd_disconnect, "quit": self.cmd_quit}
+        handler = handlers.get(cmd)
+        if handler is None:
+            self.log_line(f"Unknown command: /{cmd} · try /help")
+        else:
+            handler(args)
+
+    def cmd_help(self, args: list[str]) -> None:
+        self.log_line(" /connect <host> <username> [--wapi-version 2.13] [--ca-bundle PATH]\n"
+                      "          [--insecure] (disables certificate checks; lab use only)\n"
+                      " /list [directory] (use /list / to return to root)   /upload LOCAL [REMOTE]\n"
+                      " /download [REMOTE [LOCAL]] | --artifact backup|logs|support --output PATH\n"
+                      " /disconnect   /help   /quit")
+
+    def cmd_connect(self, args: list[str]) -> None:
+        if len(args) < 2:
+            self.log_line("Usage: /connect <host> <username> [--wapi-version 2.13] [--ca-bundle PATH]")
             return
-        fn(args)
+        host, username = args[:2]
+        version, ca, insecure = "2.13", None, False
+        try:
+            rest = iter(args[2:])
+            for flag in rest:
+                if flag == "--wapi-version": version = next(rest)
+                elif flag == "--ca-bundle": ca = next(rest)
+                elif flag == "--insecure": insecure = True
+                else: raise ValueError(f"Unknown option: {flag}")
+        except (StopIteration, ValueError) as exc:
+            self.log_line(f"Invalid connect options: {exc}")
+            return
+        if insecure and ca:
+            self.log_line("Choose either --insecure or --ca-bundle, not both.")
+            return
+        if insecure:
+            self.log_line("WARNING: TLS certificate verification disabled for this connection.")
+        self.push_screen(ConnectDialog(host, username),
+                         lambda result: self._connect_result(result, version, ca, insecure))
 
-    def _set_logs(self, text: str) -> None:
-        self.query_one("#command", RichLog).write(text)
+    def _connect_result(self, credentials: tuple[str, str, str] | None, version: str,
+                        ca: str | None, insecure: bool = False) -> None:
+        if not credentials:
+            self.log_line("Connection cancelled.")
+            return
+        host, username, password = credentials
+        self.generation += 1
+        generation = self.generation
+        previous = self.client
+        if previous is not None:
+            self.executor.submit(previous.disconnect)
+        self.client = None
+        self.grid = None
+        self._clear_files()
+        self._update_grid(None)
+        def work(secret: str = password) -> tuple[NiosClient, GridInfo]:
+            client = NiosClient(host, wapi_version=version, ca_bundle=ca, insecure=insecure)
+            try:
+                info = client.connect(username, secret)
+                if generation != self.generation:
+                    client.disconnect()
+                return client, info
+            except Exception:
+                client.disconnect()
+                raise
+        def done(value: Any, error: Exception | None) -> None:
+            if error:
+                self._finish(None, error)
+                return
+            self.client, self.grid = value
+            self._update_grid(value[1], insecure)
+            if insecure:
+                self.log_line("INSECURE TLS SESSION — certificate verification is disabled.")
+            self.log_line(f"Connected to {value[1].name} ({host}).")
+            self._refresh_files("/")
+        self._dispatch("Connecting…" + (" [TLS verification disabled]" if insecure else ""), work, done, generation)
+        del password
 
-    def _set_grid_info(self, text: str) -> None:
-        self.query_one("#gridinfo", Static).update(text)
+    def _clear_files(self) -> None:
+        self.files = []
+        self.directory = "/"
+        self.query_one("#files", DataTable).clear()
+        self.query_one("#path-label", Static).update("REMOTE FILES  ·  /")
 
-    def _set_files(self, text) -> None:
-        self.query_one("#files", RichLog).write(text)
+    def _update_grid(self, info: GridInfo | None, insecure: bool = False) -> None:
+        panel = self.query_one("#gridinfo", Static)
+        if info is None:
+            panel.update("GRID STATUS\nNot connected")
+            return
+        width = max(12, panel.size.width - 4)
+        lines = [
+            self._fit(f"Grid {info.name}", width),
+            self._fit(f"Host {info.host}", width),
+            self._fit(f"WAPI {info.wapi_version}", width),
+            self._fit(f"Services {info.service_status}", width),
+            "⚠ INSECURE TLS" if insecure else "TLS verified",
+        ]
+        panel.update("\n".join(lines))
+
+    @staticmethod
+    def _fit(value: str, width: int) -> str:
+        return value if len(value) <= width else value[: max(1, width - 1)] + "…"
+
+    def cmd_list(self, args: list[str]) -> None:
+        if not self.client:
+            self.log_line("Connect first with /connect.")
+            return
+        self._refresh_files(args[0] if args else self.directory)
+
+    def _refresh_files(self, directory: str) -> None:
+        client, generation = self.client, self.generation
+        if client is None: return
+        def done(value: Any, error: Exception | None) -> None:
+            if error: self._finish(None, error); return
+            self.directory, self.files = directory, value
+            table = self.query_one("#files", DataTable)
+            table.clear()
+            if directory != "/":
+                table.add_row("↰  .. (parent)", "DIRECTORY", "", key="__parent__")
+            for item in value:
+                is_directory = item.type.upper() == "DIRECTORY"
+                table.add_row(("📁 " if is_directory else "   ") + item.name,
+                              item.type, self._format_timestamp(item.last_modify), key=item.full_path)
+            self.query_one("#path-label", Static).update(f"REMOTE FILES  ·  {directory}")
+            self.log_line(f"{len(value)} entries in {directory}.")
+        self._dispatch(f"Listing {directory}", lambda: client.list_files(directory), done, generation)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        key = str(event.row_key.value)
+        if key == "__parent__":
+            self._refresh_files(str(Path(self.directory).parent))
+            return
+        item = next((file for file in self.files if file.full_path == key), None)
+        if item and item.type.upper() == "DIRECTORY":
+            self._refresh_files(item.full_path)
+
+    @staticmethod
+    def _format_timestamp(value: Any) -> str:
+        if value is None:
+            return "—"
+        try:
+            return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError, OSError, OverflowError):
+            return str(value)
+
+    def cmd_upload(self, args: list[str]) -> None:
+        if not self.client: self.log_line("Connect first with /connect."); return
+        if not args: self.log_line("Usage: /upload LOCAL_PATH [REMOTE_PATH]"); return
+        local = Path(args[0]).expanduser()
+        remote = args[1] if len(args) > 1 else str(Path(self.directory) / local.name)
+        if not remote.startswith("/"):
+            self.log_line("Remote upload path must be absolute (for example /directory/file).")
+            return
+        client, generation = self.client, self.generation
+        def preflight() -> bool:
+            existing = client.list_files(str(Path(remote).parent))
+            return any(f.full_path == remote for f in existing)
+        def checked(exists: Any, error: Exception | None) -> None:
+            if error: self._finish(None, error); return
+            if exists:
+                self.log_line(f"Remote destination exists: {remote}. Choose a different name; existing files are never overwritten.")
+                return
+            self._dispatch(f"Uploading {local.name}", lambda: client.upload(str(local), remote),
+                           self._finish, generation)
+        self._dispatch(f"Checking remote destination {remote}", preflight, checked, generation)
+
+    def cmd_download(self, args: list[str]) -> None:
+        if not self.client: self.log_line("Connect first with /connect."); return
+        if args and args[0] == "--artifact":
+            if len(args) < 2: self.log_line("Usage: /download --artifact backup|logs|support --output PATH [--member HOST] [--log-type TYPE]"); return
+            kind = args[1]
+            options: dict[str, str] = {}
+            try:
+                index = 2
+                while index < len(args):
+                    flag = args[index]
+                    if flag not in {"--output", "--member", "--log-type"} or index + 1 >= len(args):
+                        raise ValueError(f"Invalid artifact option: {flag}")
+                    options[flag] = args[index + 1]
+                    index += 2
+            except ValueError as exc:
+                self.log_line(str(exc)); return
+            output = options.get("--output")
+            if not output: self.log_line("Specify --output PATH."); return
+            member = options.get("--member")
+            log_type = options.get("--log-type", "SYSLOG")
+            self._download_to(kind, output, lambda client, path: client.download_artifact(kind, path, member, log_type))
+            return
+        selected = None
+        if not args:
+            table = self.query_one("#files", DataTable)
+            keys = list(table.rows)
+            row = table.cursor_row
+            key = str(keys[row].value) if row < len(keys) else ""
+            selected = next((file for file in self.files if file.full_path == key), None)
+            if not selected or selected.type.upper() == "DIRECTORY":
+                self.log_line("Select a file or use /download REMOTE_PATH [LOCAL_PATH]."); return
+        remote = args[0] if args else selected.full_path
+        local = Path(args[1] if len(args) > 1 else Path(remote).name).expanduser()
+        client = self.client
+        if local.exists():
+            self.log_line(f"Local destination exists: {local}. Choose a different name; existing files are never overwritten.")
+            return
+        self._dispatch(f"Downloading {remote}", lambda: client.download(remote, str(local)),
+                       self._finish, self.generation)
+
+    def _download_to(self, kind: str, output: str, operation: Any) -> None:
+        if kind not in {"backup", "logs", "support"}:
+            self.log_line("Artifact must be backup, logs, or support."); return
+        client, generation, path = self.client, self.generation, Path(output).expanduser()
+        if path.exists():
+            self.log_line(f"Local destination exists: {path}. Choose a different name; existing files are never overwritten.")
+            return
+        self._dispatch(f"Downloading {kind} artifact", lambda: operation(client, str(path)),
+                       self._finish, generation)
+
+    def cmd_disconnect(self, args: list[str]) -> None:
+        if not self.client:
+            if self.generation and self.grid is None:
+                self.generation += 1
+                self._clear_files()
+                self.log_line("Pending connection cancelled.")
+            else:
+                self.log_line("Not connected.")
+            return
+        client = self.client
+        self.generation += 1
+        generation = self.generation
+        self.client = None
+        self.grid = None
+        self._clear_files()
+        self._update_grid(None)
+        def done(value: Any, error: Exception | None) -> None:
+            self._finish("Disconnected", error)
+        self._dispatch("Disconnecting", client.disconnect, done, generation)
+
+    def cmd_quit(self, args: list[str]) -> None:
+        self.exit()
+
+    def on_unmount(self) -> None:
+        self.generation += 1
+        if self.client is not None:
+            self.executor.submit(self.client.disconnect)
+            self.client = None
+        self.executor.shutdown(wait=False, cancel_futures=False)
 
     def action_toggle_dark(self) -> None:
-        """An action to toggle dark mode."""
-        self.theme = (
-            "textual-dark" if self.theme == "textual-light" else "textual-light"
-        )
+        self.theme = "textual-dark" if self.theme == "textual-light" else "textual-light"
 
 
 if __name__ == "__main__":
-    app = NiosfileManager()
-    app.run()
+    NiosFileManager().run()

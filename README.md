@@ -1,79 +1,245 @@
-# nios-file-manager
+# NIOS File Manager
 
-A small **Textual** TUI for interacting with an **Infoblox NIOS** grid via **WAPI**, using the `ibx-sdk` `Gift` client.
+A command-driven **Textual TUI** for Infoblox **NIOS WAPI**. Browse the Grid's
+file-distribution directory, upload files, and request supported WAPI-generated
+downloads. This is an early implementation, not a general-purpose appliance
+filesystem browser.
 
-The app provides a split-pane terminal UI with a command input at the bottom. Current focus is on establishing a WAPI session and showing grid/status + command output.
+## Features and limitations
 
-## What it looks like
+- Selectable remote file table with directory navigation.
+- Connected Grid information in the upper-right panel; command input and
+  activity below it.
+- Masked password prompt, configurable WAPI version, verified TLS by default,
+  and an explicit insecure option for approved lab testing.
+- Background network operations keep the interface responsive.
+- Streaming uploads and generated downloads, bounded request timeouts,
+  pagination, error reporting, and refusal to overwrite existing destinations.
+- No archive extraction, file deletion command, service reconfiguration, or
+  credential persistence.
 
-Layout (current):
-- **Left pane**: “NIOS Files” (intended for file listings / results)
-- **Right pane**:
-  - **Grid Information** (status)
-  - **Command Output** (logs/results)
-  - **Command input** (single-line input at the bottom)
+**Important: downloading an existing file-distribution entry through WAPI is
+not implemented.** The reviewed WAPI 2.13.7 reference does not establish an
+operation that returns its contents. `/download` reports this limitation rather
+than using HTTP file distribution, FTP, TFTP, or an invented WAPI endpoint.
+This means an uploaded ZIP cannot currently be downloaded again through this
+application. Generated WAPI downloads are a separate, supported workflow.
 
-Keyboard:
-- `d` — toggle dark mode
+## Requirements and installation
 
-## Requirements
+- Python **3.14+**, matching `pyproject.toml` and `.python-version`.
+- HTTPS reachability to the Grid Manager and permission to use WAPI and the
+  requested file operations.
+- A compatible appliance/WAPI release. The default WAPI version is **2.13**;
+  configure another supported version when connecting. Compatibility with all
+  NIOS releases has not been established.
+- A trusted certificate/CA bundle if the appliance certificate is not trusted
+  by the bundled public CA store.
 
-- Python 3.10+ (works on newer versions as well)
-- Network reachability to your NIOS Grid Manager (HTTPS/WAPI)
-- Packages:
-  - `textual`
-  - `ibx-sdk`
+With [uv](https://docs.astral.sh/uv/) installed, from the project directory:
 
-## Install
-
-```bash
-python -m venv venv
-source venv/bin/activate
-pip install -U pip
-pip install textual ibx-sdk
+```sh
+uv sync
+uv run python main.py
 ```
 
-## Run
+This repository is a source-run application, not an installable package: it does
+not declare a build backend. Do not use `pip install .`. If using an existing
+virtual environment with the dependencies already installed, run
+`.venv/bin/python main.py` directly.
 
-```bash
-python ./nios-file-manager.py
+The project uses `ibx-sdk==0.7.7`, Textual, and HTTPX. The backend composes a
+bounded HTTPX session with the SDK's `Gift` configuration, avoiding the installed
+SDK's insecure TLS defaults and buffering upload helper.
+
+## Layout and keyboard use
+
+The left pane shows entries in the current remote directory. The upper-right
+pane identifies the connected Grid, appliance, WAPI version, and reported service
+status. The lower-right area contains activity and command entry.
+
+- **Tab / Shift+Tab:** move focus between controls.
+- **Up / Down:** select a file-table row.
+- **Enter on a directory:** open it.
+- **Ctrl+L:** focus command entry.
+- **d:** toggle theme when the command field is not consuming text.
+
+Use a terminal at least 80 columns by 24 rows. Shell-style quoting supports paths
+containing spaces. Commands are interpreted by the application, not a shell.
+
+## Commands
+
+### Connect
+
+```text
+/connect grid.example.net admin
+/connect grid.example.net admin --wapi-version 2.13 --ca-bundle "/path/to/trusted-ca.pem"
 ```
 
-## Usage
+Enter the password in the masked dialog, not in the command itself. Credentials
+are held in memory for the session and are not saved to disk by the application.
+Do not include passwords in screenshots, issue reports, or terminal transcripts.
 
-Type commands into the input at the bottom and press **Enter**.
+For an **explicitly approved non-production lab only**:
 
-### Commands
+```text
+/connect lab-grid.example.net admin --insecure
+```
 
-- `help`  
-  Shows available commands.
+`--insecure` disables certificate and hostname verification for that connection.
+The UI displays a warning. It must not be combined with `--ca-bundle`.
+For production, omit `--insecure` and provide a trusted bundle when needed.
+Never assume that encryption without certificate verification authenticates
+the appliance.
 
-- `connect <grid_mgr> <username> <password>`  
-  Connects to the specified Grid Manager (IP/hostname). The app sets `wapi_ver` to `2.13`.
+### Browse and upload
 
-  Example:
-  ```text
-  connect 192.168.50.150 admin infoblox
-  ```
+```text
+/list
+/list /boot
+/upload "./test.zip" /unique-test-name.zip
+```
 
-After a successful connect, the app attempts to query the grid name and display it in the **Grid Information** pane.
+`/list` refreshes the current directory. Remote paths must be absolute POSIX
+paths; traversal and URL escape syntax are rejected. The source must be a regular
+local file. Uploading a ZIP transfers it as-is and **does not extract it**.
+The destination directory must already exist.
 
-> Note: Passing passwords on the command line is convenient but not ideal for security (shell history, screen recording, etc.). A future improvement is prompting securely or loading from config/env vars.
+Upload uses the documented sequence:
 
-## Development notes
+1. `POST fileop?_function=uploadinit`.
+2. Multipart upload to the returned same-origin HTTPS URL.
+3. `POST fileop?_function=setfiledest` with `dest_path`, `type=TFTP_FILE`,
+   the transfer token, and `extract=false`.
 
-- The UI is built with `Horizontal` + `Vertical` containers and uses:
-  - `Static`-style panes for labels/panels
-  - `RichLog` for output panes (supports Rich markup like `[blue]text[/blue]`)
-- Some WAPI endpoints may return JSON payloads as a **list** of objects (even for single results). Code should handle both list/dict shapes when parsing responses.
+Existing remote destinations are rejected by a preflight listing. WAPI does not
+provide a documented atomic no-clobber guarantee for this workflow: another
+client could create the same destination between the check and finalization.
+Use unique filenames, especially for testing.
 
-## Roadmap ideas
+### Download WAPI-generated artifacts
 
-- File listing pane backed by `RichLog` or `DataTable`
-- Modal selection popups for itemized actions (Textual `ModalScreen` + `OptionList`/`SelectionList`)
-- Config/credential handling (env vars, config file, secure prompts)
-- Workers for non-blocking WAPI calls (avoid UI freezes on slow requests)
+```text
+/download --artifact backup --output "./grid-backup.tar.gz"
+/download --artifact logs --member member.example.net --output "./syslog.tar.gz"
+/download --artifact logs --member member.example.net --log-type AUDITLOG --output "./audit.tar.gz"
+/download --artifact support --member member.example.net --output "./support.tar.gz"
+```
 
-## License
+- **backup:** requests `getgriddata` with `type=BACKUP`.
+- **logs:** requests `get_log_files`; requires a member. Supported log types:
+  `SYSLOG`, `AUDITLOG`, `MSMGMTLOG`, `DELTALOG`, `OUTBOUND`, `PTOPLOG`,
+  and `DISCOVERY_CSV_ERRLOG`. The default is `SYSLOG`; rotated logs are excluded.
+- **support:** requests `get_support_bundle`; requires a member. Optional cache,
+  core-file, log-file, and log-rotation collection flags are disabled to minimize
+  appliance impact. This is not a full diagnostic bundle.
 
-Add your preferred license (e.g., MIT) in `LICENSE`.
+These operations can consume appliance resources and produce sensitive data.
+Use the least-privileged account permitted for the operation and protect the
+downloaded files. They are not automatically run during the upload lab test.
+
+The application streams the returned URL into a temporary sibling file, calls
+`downloadcomplete`, then publishes the completed file without replacing an
+existing destination. Parent directories must already exist. Partial local
+files are removed on failure. If appliance-side completion fails, the operation
+is reported as failed; temporary appliance data may remain subject to NIOS
+cleanup. Authentication is not sent to a different host or port, or through
+redirects.
+
+### Existing distribution entries
+
+```text
+/download /boot/config.cfg "./config.cfg"
+```
+
+The command is reserved for downloading an existing distribution file but
+currently reports `UnsupportedOperation`. Selecting a file does not establish a
+WAPI content-download capability. `fileop read` exports WAPI object data, and
+`get_file_url` retrieves the URL associated with a `fileop read` task; neither is
+documented as retrieving arbitrary distribution-file bytes.
+
+### Session and help
+
+```text
+/help
+/disconnect
+/quit
+```
+
+## Failure handling and troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| Certificate verification fails | Check the appliance hostname and certificate chain; supply a verified PEM CA bundle. Use `--insecure` only in an explicitly approved lab. |
+| Connection or transfer times out | Check routing, HTTPS access, appliance load, and WAPI permissions. The default request timeout is 30 seconds; long-running artifact generation may exceed it. |
+| HTTP error | Verify the selected WAPI version, account permissions, and requested object's availability. Errors are sanitized rather than dumping raw responses or transfer tokens. |
+| Destination already exists | Choose another local or remote filename. The app does not delete or replace the existing file. |
+| Existing-file download is unavailable | This is the documented implementation limitation above, not a reason to enable another protocol automatically. |
+| Upload finalization fails | Refresh the directory before retrying. A timeout can leave the final state uncertain; uploads are not automatically retried. |
+| No generated artifact appears | Check the destination directory, selected member, and appliance permissions. Very large exports can exceed resource or timeout limits. |
+
+Disconnecting closes the local session. Remote appliance authentication cookies
+remain governed by NIOS session expiration; this implementation does not issue
+an explicit WAPI logout request.
+
+## Verification
+
+Offline tests require no appliance or extra test dependency:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+They cover the WAPI request sequence with mocked HTTP responses, TLS options,
+pagination, malformed responses, path and transfer-URL validation, safe download
+publication, and headless TUI interactions. Mocked tests do not prove live
+appliance compatibility.
+
+### Explicit lab upload test
+
+`tests/test_live.py` is skipped unless `NIOS_LIVE_TEST=1`. When opted in, it:
+
+1. Connects to the explicitly configured lab.
+2. Uploads the project's `test.zip` under a UUID-based remote name.
+3. Checks that the uploaded file appears in the listing.
+4. Confirms the current distribution-download capability limitation.
+5. Deletes **only** that uniquely named test copy and verifies its absence.
+6. Checks that the local fixture's SHA-256 checksum is unchanged.
+
+**It does not validate a successful file-content download round trip.**
+It performs real upload and delete operations and must not target production.
+Cleanup is attempted after upload failure too; network failure may prevent
+cleanup, in which case inspect the lab for the UUID-named test file.
+
+For the approved lab, the following zsh commands prompt without putting the
+password in shell history. Set `NIOS_INSECURE=1` only if its TLS bypass is
+explicitly approved; otherwise set `NIOS_CA_BUNDLE` to a trusted bundle path.
+
+```sh
+export NIOS_HOST=10.113.21.71
+export NIOS_USERNAME=admin
+export NIOS_WAPI_VERSION=2.13
+export NIOS_LIVE_TEST=1
+export NIOS_INSECURE=1  # Approved non-production lab ONLY.
+read -s "NIOS_PASSWORD?Lab password: "; printf '\n'
+export NIOS_PASSWORD
+.venv/bin/python -m unittest discover -s tests -p test_live.py -v
+unset NIOS_PASSWORD NIOS_LIVE_TEST NIOS_INSECURE
+```
+
+Keep `test.zip` and downloaded appliance data out of commits unless their
+contents have been reviewed and inclusion has been explicitly authorized.
+
+## Implementation
+
+- `main.py`: Textual application and slash-command handling.
+- `nios_file_manager.tcss`: terminal layout and styling.
+- `nios_client.py`: WAPI connection, browsing, uploads, and generated downloads.
+- `tests/`: offline client/TUI tests and opt-in live lab test.
+
+## References
+
+- [NIOS WAPI 2.13.7 fileop reference](https://ipam.illinois.edu/wapidoc/objects/fileop.html)
+- [NIOS WAPI 2.13.7 tftpfiledir reference](https://ipam.illinois.edu/wapidoc/objects/tftpfiledir.html)
+- [ibx-sdk file-operation helpers](https://infoblox-ps.github.io/ibx-sdk/classes/nios/fileop/)
+- [Textual documentation](https://textual.textualize.io/)

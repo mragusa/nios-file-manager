@@ -1,0 +1,82 @@
+Screen {
+    background: $background;
+    color: $text;
+}
+Header {
+    background: $panel;
+    color: $text;
+}
+Footer {
+    background: $panel;
+    color: $text-muted;
+}
+#workspace {
+    height: 1fr;
+    padding: 1 2;
+    column-span: 1;
+}
+#file-pane {
+    width: 3fr;
+    border: round $primary;
+    background: $surface;
+    padding: 0 1;
+}
+#path-label, #activity-title {
+    height: 2;
+    padding: 0 1;
+    color: $accent;
+    text-style: bold;
+}
+#files {
+    height: 1fr;
+    border: none;
+    background: $surface;
+}
+#files > .datatable--header {
+    background: $panel;
+    color: $accent;
+    text-style: bold;
+}
+#files > .datatable--cursor {
+    background: $primary;
+    color: $text;
+}
+#file-hint {
+    height: 2;
+    color: $text-muted;
+}
+#side-pane {
+    width: 2fr;
+    margin-left: 1;
+}
+#gridinfo {
+    height: 1fr;
+    min-height: 7;
+    height: 7;
+    border: round $secondary;
+    background: $panel;
+    padding: 0 1;
+    color: $text;
+}
+#activity-title {
+    height: 2;
+    margin-top: 1;
+}
+#activity {
+    height: 2fr;
+    min-height: 5;
+    border: round $secondary;
+    background: $surface;
+    padding: 0 1;
+}
+#cmd {
+    margin-top: 1;
+    border: tall $primary;
+    background: $panel;
+}
+Input:focus {
+    border: tall $accent;
+}
+ConnectDialog, ConfirmDialog {
+    background: #0009;
+}

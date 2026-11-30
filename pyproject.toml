@@ -1,7 +1,7 @@
 [project]
 name = "nios-file-manager"
 version = "0.1.0"
-description = "Add your description here"
+description = "Command-driven Textual file manager for Infoblox NIOS WAPI"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
