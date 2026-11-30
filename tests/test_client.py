@@ -1,0 +1,276 @@
+import json
+from pathlib import Path
+import ssl
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from nios_client import NiosClient, NiosError, UnsupportedOperation
+
+
+class ClientTests(unittest.TestCase):
+    def client(self, handler):
+        client = NiosClient("grid.example")
+        client._gift.conn = httpx.Client(
+            transport=httpx.MockTransport(handler), auth=("user", "password"),
+            follow_redirects=False)
+        self.addCleanup(client.disconnect)
+        return client
+
+    def test_tls_and_inputs(self):
+        client = NiosClient("grid.example")
+        self.assertEqual(client._tls.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(client._tls.check_hostname)
+        self.assertIsInstance(client._gift.ssl_verify, str)
+        for host in ("https://grid.example", "user:pass@grid.example", "grid.example/a", ""):
+            with self.assertRaises(NiosError):
+                NiosClient(host)
+
+    def test_connect_and_close(self):
+        transport = httpx.MockTransport(lambda r: httpx.Response(
+            200, json=[{"name": "Grid", "_ref": "grid/ref"}]))
+        original = httpx.Client
+        with patch("nios_client.httpx.Client", side_effect=lambda **kw: original(
+                transport=transport, **kw)):
+            client = NiosClient("grid.example")
+            self.assertEqual(client.connect("user", "password").name, "Grid")
+            conn = client._gift.conn
+            client.disconnect()
+            self.assertTrue(conn.is_closed)
+
+    def test_grid_service_status(self):
+        for status in ("RUNNING", None):
+            client = NiosClient("grid.example")
+            row = {"name": "Grid", "_ref": "grid/ref"}
+            if status is not None:
+                row["service_status"] = status
+            client._json = lambda *a, **kw: [row]
+            with patch("nios_client.httpx.Client"):
+                self.assertEqual(client.connect("user", "password").service_status,
+                                 status if status is not None else "Unknown")
+                client.disconnect()
+
+    def test_explicit_insecure_mode(self):
+        client = NiosClient("grid.example", insecure=True)
+        self.assertTrue(client.insecure)
+        self.assertIs(client._tls, False)
+        self.assertIs(client._gift.ssl_verify, False)
+        with patch("nios_client.httpx.Client") as factory:
+            client._json = lambda *a, **kw: [{"name": "Grid", "_ref": "grid/ref"}]
+            client.connect("user", "password")
+            self.assertIs(factory.call_args.kwargs["verify"], False)
+            client.disconnect()
+        with self.assertRaises(NiosError):
+            NiosClient("grid.example", ca_bundle="custom.pem", insecure=True)
+        with self.assertRaises(NiosError):
+            NiosClient("grid.example", insecure="true")
+
+    def test_pagination(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            row = {"name": "one", "directory": "/", "type": "FILE",
+                   "_ref": "tftpfiledir/a", "last_modify": 1}
+            return httpx.Response(200, json=(
+                {"result": [row], "next_page_id": "next"} if len(calls) == 1
+                else {"result": []}))
+        client = self.client(handler)
+        self.assertEqual(client.list_files()[0].full_path, "/one")
+        self.assertEqual(calls[0].url.params["_return_fields"],
+                         "name,directory,type,last_modify")
+        self.assertEqual(calls[1].url.params["_page_id"], "next")
+
+    def test_bad_listing_and_paths(self):
+        for body in ({}, {"Error": "secret"}, {"result": [{}]},
+                     {"result": [], "next_page_id": 3}):
+            client = self.client(lambda r, b=body: httpx.Response(200, json=b))
+            with self.assertRaises(NiosError):
+                client.list_files()
+        client = self.client(lambda r: self.fail("No request expected"))
+        for path in ("/../x", "/a/./b", "/%2e%2e/x", "relative", "/a\\b"):
+            with self.assertRaises(NiosError):
+                client.list_files(path)
+        with self.assertRaises(UnsupportedOperation):
+            client.download("/file", "local")
+
+    def test_upload_sequence(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            function = request.url.params.get("_function")
+            if function == "uploadinit":
+                return httpx.Response(200, json={
+                    "url": "https://grid.example/transfer", "token": "private"})
+            if function == "setfiledest":
+                payload = json.loads(request.content)
+                self.assertEqual(payload, {"token": "private", "type": "TFTP_FILE",
+                                           "dest_path": "/file", "extract": False})
+            else:
+                self.assertIn(b'name="filedata"', request.content)
+                self.assertIn(b'name="name"', request.content)
+            return httpx.Response(200, json={})
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.write_bytes(b"contents")
+            self.client(handler).upload(source, "/file")
+        self.assertEqual(len(calls), 4)
+
+    def test_upload_rejects_non_file_before_requests(self):
+        client = self.client(lambda r: self.fail("No request expected"))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(NiosError):
+                client.upload(directory, "/file")
+            with self.assertRaises(NiosError):
+                client.upload(Path(directory) / "missing", "/file")
+
+    def test_foreign_upload_never_sent(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            return httpx.Response(200, json=[] if request.method == "GET" else {
+                "url": "https://foreign.example/upload", "token": "private"})
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.write_bytes(b"data")
+            with self.assertRaises(NiosError):
+                self.client(handler).upload(source, "/file")
+        self.assertEqual(len(calls), 2)
+
+    def test_artifact_complete_and_no_overwrite(self):
+        functions = []
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(200, content=b"binary\x00data")
+            function = request.url.params["_function"]
+            functions.append(function)
+            return httpx.Response(200, json=(
+                {"url": "https://grid.example/download", "token": "private"}
+                if function != "downloadcomplete" else {}))
+        client = self.client(handler)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "backup"
+            client.download_artifact("backup", target)
+            self.assertEqual(target.read_bytes(), b"binary\x00data")
+            with self.assertRaises(NiosError):
+                client.download_artifact("backup", target)
+            self.assertEqual(list(Path(directory).iterdir()), [target])
+        self.assertEqual(functions, ["getgriddata", "downloadcomplete"])
+
+    def test_artifact_failure_removes_partial(self):
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(302, headers={"location": "https://foreign.example"})
+            return httpx.Response(200, json={
+                "url": "https://grid.example/download", "token": "private"})
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(NiosError):
+                self.client(handler).download_artifact("backup", Path(directory) / "out")
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_transfer_url_validation(self):
+        client = NiosClient("grid.example")
+        for url in ("http://grid.example/a", "https://user:pass@grid.example/a",
+                    "https://grid.example:444/a", "https://other.example/a"):
+            with self.assertRaises(NiosError):
+                client._transfer({"url": url, "token": "private"})
+
+    def test_http_failure_status(self):
+        for status in (401, 500):
+            with self.subTest(status=status):
+                client = self.client(lambda r: httpx.Response(status, json={}))
+                with self.assertRaisesRegex(NiosError, str(status)):
+                    client.list_files()
+
+    def test_malformed_connect_closes_connection(self):
+        original = httpx.Client
+        connections = []
+        def factory(**kwargs):
+            connection = original(transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"unexpected": "shape"})), **kwargs)
+            connections.append(connection)
+            return connection
+        with patch("nios_client.httpx.Client", side_effect=factory):
+            client = NiosClient("grid.example")
+            with self.assertRaises(NiosError):
+                client.connect("user", "password")
+        self.assertTrue(connections[0].is_closed)
+        self.assertIsNone(client._gift.conn)
+
+    def test_upload_failure_does_not_finalize(self):
+        functions = []
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            function = request.url.params.get("_function")
+            if function:
+                functions.append(function)
+                return httpx.Response(200, json={
+                    "url": "https://grid.example/upload", "token": "private"})
+            return httpx.Response(500)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.write_bytes(b"data")
+            with self.assertRaises(NiosError):
+                self.client(handler).upload(source, "/file")
+        self.assertEqual(functions, ["uploadinit"])
+
+    def test_repeated_pagination_token_fails(self):
+        calls = []
+        def handler(request):
+            calls.append(request)
+            return httpx.Response(200, json={"result": [], "next_page_id": "repeat"})
+        with self.assertRaisesRegex(NiosError, "repeated"):
+            self.client(handler).list_files()
+        self.assertEqual(len(calls), 2)
+
+    def test_log_and_support_payloads(self):
+        for kind, function, payload in (
+            ("logs", "get_log_files", {"member": "member.example", "log_type": "SYSLOG",
+                                      "include_rotated": False}),
+            ("support", "get_support_bundle", {
+                "member": "member.example", "cached_zone_data": False, "core_files": False,
+                "log_files": False, "nm_snmp_logs": False, "recursive_cache_file": False,
+                "rotate_log_files": False}),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                requests = []
+                def handler(request):
+                    requests.append(request)
+                    if request.method == "GET":
+                        return httpx.Response(200, content=b"artifact")
+                    return httpx.Response(200, json={
+                        "url": "https://grid.example/download", "token": "private"})
+                self.client(handler).download_artifact(
+                    kind, Path(directory) / "out", member="member.example")
+                self.assertEqual(requests[0].url.params["_function"], function)
+                self.assertEqual(json.loads(requests[0].content), payload)
+                client = self.client(lambda r: self.fail("No request expected"))
+                with self.assertRaisesRegex(NiosError, "member"):
+                    client.download_artifact(kind, Path(directory) / "missing-member")
+
+    def test_downloadcomplete_failure_cleans_temporary(self):
+        functions = []
+        def handler(request):
+            if request.method == "GET":
+                return httpx.Response(200, content=b"artifact")
+            function = request.url.params["_function"]
+            functions.append(function)
+            if function == "downloadcomplete":
+                return httpx.Response(500)
+            return httpx.Response(200, json={
+                "url": "https://grid.example/download", "token": "private"})
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "out"
+            with self.assertRaises(NiosError):
+                self.client(handler).download_artifact("backup", destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual(functions, ["getgriddata", "downloadcomplete"])
+
+
+if __name__ == "__main__":
+    unittest.main()
