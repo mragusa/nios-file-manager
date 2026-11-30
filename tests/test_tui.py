@@ -105,8 +105,37 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                         f"Downloading {remote} via unauthenticated HTTP (unencrypted)",
                     )
                     dispatch.call_args.args[1]()
-                    client.download.assert_called_once_with(remote, local)
+                    client.download.assert_called_once_with(remote, local, protocol="http")
                     client.reset_mock()
+
+            for protocol, label in [
+                ("http", "unauthenticated HTTP"),
+                ("ftp", "anonymous FTP"),
+                ("tftp", "unauthenticated TFTP"),
+            ]:
+                for args, remote, local in cases:
+                    for position in range(len(args) + 1):
+                        options = args[:position] + ["--protocol", protocol] + args[position:]
+                        # Do not split an option from its required value.
+                        if position and args[position - 1] == "--output":
+                            continue
+                        with self.subTest(args=options), patch.object(app, "_dispatch") as dispatch:
+                            app.cmd_download(options)
+                            dispatch.assert_called_once()
+                            self.assertEqual(
+                                dispatch.call_args.args[0],
+                                f"Downloading {remote} via {label} (unencrypted)",
+                            )
+                            dispatch.call_args.args[1]()
+                            client.download.assert_called_once_with(
+                                remote, local, protocol=protocol
+                            )
+                            client.reset_mock()
+            # A selected protocol applies only to that command.
+            with patch.object(app, "_dispatch") as dispatch:
+                app.cmd_download([])
+                dispatch.call_args.args[1]()
+                client.download.assert_called_once_with("/test.cap", "test.cap", protocol="http")
 
     async def test_download_rejects_invalid_arguments(self) -> None:
         app = NiosFileManager()
@@ -119,6 +148,16 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                 ["/test.cap", "local.cap", "--output", "other.cap"],
                 ["--output", "one.cap", "--output", "two.cap"],
                 ["--output", ""],
+                ["--protocol"],
+                ["--protocol", ""],
+                ["--protocol", "--output", "local.cap"],
+                ["--protocol", "https"],
+                ["--protocol", "FTP"],
+                ["--protocol", "http", "--protocol", "ftp"],
+                ["--protocol", "tftp", "--protocol", "tftp"],
+                ["--protocol", "ftp", "--output", "one", "--output", "two"],
+                ["--artifact", "backup", "--output", "backup.tgz", "--protocol", "ftp"],
+                ["--protocol", "ftp", "--artifact", "backup", "--output", "backup.tgz"],
             ]:
                 with self.subTest(args=args), patch.object(app, "_dispatch") as dispatch:
                     with patch.object(app, "log_line") as log:

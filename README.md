@@ -3,7 +3,7 @@
 A command-driven **Textual TUI** for Infoblox **NIOS**. Use **WAPI over HTTPS**
 to browse the Grid's file-distribution directory, upload files, and request
 generated artifacts. Download existing distribution files through the appliance's
-**unauthenticated HTTP File Distribution** service.
+**HTTP, anonymous FTP, or TFTP File Distribution** services.
 
 ## Features and limitations
 
@@ -13,26 +13,28 @@ generated artifacts. Download existing distribution files through the appliance'
 - Masked password prompt, configurable WAPI version, verified TLS by default,
   and an explicit insecure option for approved lab testing.
 - Background network operations keep the interface responsive.
-- Streaming uploads, HTTP file downloads, and generated WAPI downloads; bounded request timeouts,
+- Streaming uploads, HTTP/FTP/TFTP file downloads, and generated WAPI downloads; bounded request timeouts,
   pagination, error reporting, and refusal to overwrite existing destinations.
 - No archive extraction, file deletion command, service reconfiguration, or
   credential persistence.
 
 **Transport distinction:** existing-file `/download` requests use HTTP File
-Distribution, not WAPI. The reviewed WAPI reference and lab appliance's exposed
+Distribution by default, with explicit FTP or TFTP selection available, not WAPI.
+The reviewed WAPI reference and lab appliance's exposed
 `fileop` schema do not establish retrieval of arbitrary distribution-file contents.
-Generated WAPI downloads remain a separate HTTPS workflow. HTTP traffic is
-unencrypted; use this feature only on an appropriate trusted network.
+Generated WAPI downloads remain a separate HTTPS workflow. HTTP, FTP, and TFTP
+traffic is unencrypted; use these features only on an appropriate trusted network.
 
 ## Requirements and installation
 
 - Python **3.14+**, matching `pyproject.toml` and `.python-version`.
 - HTTPS reachability to the Grid Manager and permission to use WAPI and the
   requested file operations.
-- For existing-file downloads: HTTP File Distribution enabled on the appliance,
-  TCP port 80 reachable from the client, and appliance ACLs permitting access.
-  The HTTP service uses the connected host's address; no separate member or
-  distribution-port setting is currently exposed.
+- For existing-file downloads: the selected File Distribution service enabled,
+  appliance ACLs permitting access, and appropriate network reachability.
+  Standard ports are HTTP TCP 80, FTP TCP 21 plus passive data ports, and TFTP
+  UDP 69 plus the server-selected UDP transfer port. Each service uses the
+  connected host's address; no separate member or custom-port setting is exposed.
 - A compatible appliance/WAPI release. The default WAPI version is **2.13**;
   configure another supported version when connecting. Compatibility with all
   NIOS releases has not been established.
@@ -51,7 +53,9 @@ not declare a build backend. Do not use `pip install .`. If using an existing
 virtual environment with the dependencies already installed, run
 `.venv/bin/python main.py` directly.
 
-The project uses `ibx-sdk==0.7.7`, Textual, and HTTPX. The backend composes a
+The project uses `ibx-sdk==0.7.7`, Textual, HTTPX, and `tftpy==0.8.7` for TFTP.
+FTP uses Python's standard-library `ftplib`. Run `uv sync` after updating to
+install the TFTP dependency. The backend composes a
 bounded HTTPX session with the SDK's `Gift` configuration, avoiding the installed
 SDK's insecure TLS defaults and buffering upload helper.
 
@@ -156,10 +160,12 @@ is reported as failed; temporary appliance data may remain subject to NIOS
 cleanup. Authentication is not sent to a different host or port, or through
 redirects.
 
-### Download existing distribution files over HTTP
+### Download existing distribution files
 
 ```text
 /download /test.cap --output "/Users/mragusa/test.cap"
+/download /test.cap --protocol ftp --output "./test-ftp.cap"
+/download /test.cap --protocol tftp --output "./test-tftp.cap"
 /download /boot/config.cfg "./config.cfg"
 /download --output "./selected-file.bin"
 /download
@@ -171,17 +177,32 @@ For a connection to `10.113.21.71`, `/test.cap` is fetched from:
 http://10.113.21.71/test.cap
 ```
 
-The positional destination form remains supported. Omit the remote path to use
+HTTP is the default; `--protocol http`, `--protocol ftp`, and `--protocol tftp`
+select a transport explicitly. The positional destination form remains supported.
+Omit the remote path to use
 the selected file-table entry; omit the destination to save under the remote
 basename in the current working directory. Invalid or ambiguous options are
 rejected. Existing local files and symlinks are never overwritten, and the parent
 directory must exist.
 
-HTTP retrieval uses a **separate client**, with no WAPI authentication, cookies,
-or transfer tokens. Access is determined by the appliance's HTTP distribution
-ACLs. The application does not change these ACLs or enable the service itself.
-Redirects are refused; no alternate service or protocol is tried automatically.
-`--insecure` affects WAPI TLS verification only; HTTP has no TLS to verify.
+Each transport is isolated from WAPI authentication, cookies, and transfer tokens:
+
+- **HTTP:** a separate unauthenticated client, with redirects refused.
+- **FTP:** anonymous FTP login only. FTP still requires a protocol-level `USER`
+  exchange; the app does not send a NIOS username/password. Passive, binary
+  retrieval is used. Appliances that require named-user authentication are not
+  supported by this anonymous mode.
+- **TFTP:** binary (octet) retrieval without authentication. Remote filenames
+  are relative to the server's TFTP root; client-IP-specific virtual roots can
+  make this differ from the WAPI listing. The current client supports IPv4,
+  not IPv6. Packet timeouts are capped at five seconds with three attempts;
+  these are per-packet limits, not an overall transfer deadline.
+
+Access is determined by the appliance's service-specific ACLs. Anonymous FTP must
+also be permitted by its FTP configuration. The application does not change ACLs,
+enable services, or try another protocol automatically after a failure.
+`--insecure` affects WAPI TLS verification only; these distribution protocols do
+not use TLS.
 
 Downloads stream into a temporary sibling file and are published without replacing
 an existing destination only after a successful transfer. Partial local files
@@ -208,7 +229,9 @@ distribution-file bytes.
 | Connection or transfer times out | Check routing, HTTPS access, appliance load, and WAPI permissions. The default request timeout is 30 seconds; long-running artifact generation may exceed it. |
 | HTTP error | Note the failing stage and any sanitized WAPI error code/message. Verify the selected WAPI version, account permissions, and requested object's availability. Raw responses, transfer URLs, and transfer tokens are not dumped. |
 | Destination already exists | Choose another local or remote filename. The app does not delete or replace the existing file. |
-| HTTP file download returns 403/404 or cannot connect | Check HTTP File Distribution, its client ACLs, LAN reachability on port 80, and the exact remote path. WAPI login success alone does not establish HTTP-service access. Redirects are not followed. |
+| HTTP file download returns 403/404 or cannot connect | Check HTTP File Distribution, its client ACLs, LAN reachability on port 80, and the exact remote path. WAPI login success alone does not establish distribution-service access. Redirects are not followed. |
+| Anonymous FTP login or retrieval fails | Check FTP enablement, anonymous access, the FTP-specific ACL, passive data-port reachability, and the file's visibility under the anonymous FTP root. |
+| TFTP times out or reports file not found | Check TFTP enablement/ACLs, UDP 69 and transfer-port reachability, and any client-specific virtual TFTP root. |
 | Upload finalization fails | Refresh the directory before retrying. A timeout can leave the final state uncertain; uploads are not automatically retried. |
 | No generated artifact appears | Check the destination directory, selected member, and appliance permissions. Very large exports can exceed resource or timeout limits. |
 
@@ -255,19 +278,30 @@ pagination, malformed responses, path and transfer-URL validation, safe download
 publication, and headless TUI interactions. Mocked tests do not prove live
 appliance compatibility.
 
-### Credential-free live HTTP check
+### Credential-free live distribution check
 
 To verify the existing lab `/test.cap` against a local fixture without uploading
 or deleting appliance files:
 
 ```sh
-NIOS_HTTP_LIVE_TEST=1 NIOS_HOST=10.113.21.71 \
+NIOS_DISTRIBUTION_LIVE_TEST=1 NIOS_HOST=10.113.21.71 \
 NIOS_REMOTE_FILE=/test.cap NIOS_TEST_FILE="$PWD/test-dns-capture.cap" \
 .venv/bin/python -m unittest discover -s tests -p test_live.py -v
 ```
 
 The named local fixture must exist. No WAPI login is performed by this test;
 it downloads into a temporary directory and compares file size and SHA-256.
+To test all three transports, additionally set
+`NIOS_DOWNLOAD_PROTOCOLS=http,ftp,tftp`; the default is `http`. Enable only services
+you intend to test, with appropriate ACLs. The legacy `NIOS_HTTP_LIVE_TEST=1`
+opt-in remains accepted.
+
+Observed lab results for `10.113.21.71` and `/test.cap`: HTTP retrieval matched
+the local fixture's size and SHA-256. FTP could not establish a TCP connection
+to port 21, and TFTP received no response within its retry limit. FTP/TFTP
+implementations have offline coverage, but successful live retrieval remains
+unverified until service enablement, ACLs, and network reachability are confirmed.
+No appliance configuration was changed during these checks.
 
 ### Explicit lab upload/download round-trip test
 
@@ -276,11 +310,12 @@ it downloads into a temporary directory and compares file size and SHA-256.
 1. Connects to the explicitly configured lab.
 2. Uploads the project's `test.zip` (or explicit `NIOS_TEST_FILE`) under a UUID-based remote name.
 3. Checks that the uploaded file appears in the listing.
-4. Downloads the copy through unauthenticated HTTP and verifies its SHA-256.
+4. Downloads the copy through HTTP (or explicit `NIOS_DOWNLOAD_PROTOCOL=ftp` or
+   `tftp`) and verifies its SHA-256.
 5. Deletes **only** that uniquely named test copy and verifies its absence.
 6. Checks that the local fixture's SHA-256 checksum is unchanged.
 
-This test requires HTTP File Distribution and appropriate ACLs in addition to WAPI.
+This test requires the selected File Distribution service and appropriate ACLs in addition to WAPI.
 It performs real upload and delete operations and must not target production.
 Cleanup is attempted after upload failure too; network failure may prevent
 cleanup, in which case inspect the lab for the UUID-named test file.
@@ -310,7 +345,7 @@ contents have been reviewed and inclusion has been explicitly authorized.
 
 - `main.py`: Textual application and slash-command handling.
 - `nios_file_manager.tcss`: terminal layout and styling.
-- `nios_client.py`: WAPI operations and isolated unauthenticated HTTP file downloads.
+- `nios_client.py`: WAPI operations and isolated HTTP, anonymous FTP, and TFTP downloads.
 - `tests/`: offline client/TUI tests and opt-in live lab test.
 
 ## References

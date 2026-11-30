@@ -39,7 +39,10 @@ class LiveLabTests(unittest.TestCase):
                 self.assertEqual(matches[0].type, "FILE")
                 with tempfile.TemporaryDirectory(dir=os.environ.get("NIOS_TEST_TEMP")) as directory:
                     downloaded = Path(directory) / fixture.name
-                    client.download(remote_path, downloaded)
+                    client.download(
+                        remote_path, downloaded,
+                        protocol=os.environ.get("NIOS_DOWNLOAD_PROTOCOL", "http"),
+                    )
                     with downloaded.open("rb") as result:
                         self.assertEqual(
                             hashlib.file_digest(result, "sha256").hexdigest(), original_hash
@@ -66,22 +69,31 @@ class LiveLabTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    os.environ.get("NIOS_HTTP_LIVE_TEST") == "1", "HTTP retrieval requires explicit opt-in."
+    os.environ.get("NIOS_DISTRIBUTION_LIVE_TEST") == "1"
+    or os.environ.get("NIOS_HTTP_LIVE_TEST") == "1",
+    "Distribution retrieval requires explicit opt-in.",
 )
-class LiveHttpDownloadTests(unittest.TestCase):
+class LiveDistributionDownloadTests(unittest.TestCase):
     def test_existing_file_matches_fixture_without_credentials(self):
         fixture = Path(os.environ["NIOS_TEST_FILE"])
         with fixture.open("rb") as source:
             expected = hashlib.file_digest(source, "sha256").hexdigest()
         client = NiosClient(os.environ["NIOS_HOST"])
-        with tempfile.TemporaryDirectory(dir=os.environ.get("NIOS_TEST_TEMP")) as directory:
-            downloaded = Path(directory) / "downloaded.bin"
-            # No connect call: HTTP distribution does not use WAPI credentials.
-            client.download(os.environ.get("NIOS_REMOTE_FILE", "/test.cap"), downloaded)
-            with downloaded.open("rb") as result:
-                self.assertEqual(hashlib.file_digest(result, "sha256").hexdigest(), expected)
-            self.assertEqual(downloaded.stat().st_size, fixture.stat().st_size)
-            self.assertIsNone(client._gift.conn)
+        protocols = os.environ.get("NIOS_DOWNLOAD_PROTOCOLS", "http").split(",")
+        for protocol in protocols:
+            with self.subTest(protocol=protocol), tempfile.TemporaryDirectory(
+                dir=os.environ.get("NIOS_TEST_TEMP")
+            ) as directory:
+                downloaded = Path(directory) / "downloaded.bin"
+                # No connect call: distribution clients do not use WAPI credentials.
+                client.download(
+                    os.environ.get("NIOS_REMOTE_FILE", "/test.cap"), downloaded,
+                    protocol=protocol,
+                )
+                with downloaded.open("rb") as result:
+                    self.assertEqual(hashlib.file_digest(result, "sha256").hexdigest(), expected)
+                self.assertEqual(downloaded.stat().st_size, fixture.stat().st_size)
+                self.assertIsNone(client._gift.conn)
 
 
 if __name__ == "__main__":

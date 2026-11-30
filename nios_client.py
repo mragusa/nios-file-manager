@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 import base64
+import ftplib
+import logging
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -12,7 +14,26 @@ from urllib.parse import quote, quote_plus, urlsplit
 
 import certifi
 import httpx
+import tftpy
 from ibx_sdk.nios.gift import Gift
+
+
+class _TftpDiagnosticFilter(logging.Filter):
+    def filter(self, record):
+        # The library can log arbitrary peer error strings and packet contents.
+        record.msg = "TFTP transport diagnostic (details suppressed)."
+        record.args = ()
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+        return True
+
+
+for _module in (
+    "TftpClient", "TftpContext", "TftpPacketFactory", "TftpPacketTypes",
+    "TftpStates", "TftpShared",
+):
+    logging.getLogger("tftpy." + _module).addFilter(_TftpDiagnosticFilter())
 
 
 class NiosError(Exception):
@@ -277,11 +298,15 @@ class NiosClient:
         except OSError:
             raise NiosError(f"Upload {phase}: source file could not be read.") from None
 
-    def download(self, remote_path, local_path) -> None:
-        """Download via unauthenticated HTTP port 80, independent of the WAPI port."""
+    def download(self, remote_path, local_path, protocol="http") -> None:
+        """Download anonymously on the selected protocol's standard port."""
+        if protocol not in ("http", "ftp", "tftp"):
+            raise NiosError("Download protocol must be http, ftp, or tftp.")
         remote = _path(remote_path)
         if remote == "/":
             raise NiosError("A source file name is required.")
+        if protocol == "tftp" and ":" in self._origin.host:
+            raise NiosError("TFTP supports IPv4 hosts only; IPv6 is not supported.")
         destination = Path(local_path)
         if os.path.lexists(destination):
             raise NiosError("Local destination already exists; choose a new name.")
@@ -292,23 +317,41 @@ class NiosClient:
             with tempfile.NamedTemporaryFile(
                     dir=destination.parent, prefix=".nios-", delete=False) as out:
                 temporary = Path(out.name)
-                with httpx.Client(auth=None, cookies=None, trust_env=False,
-                                  follow_redirects=False, timeout=self.timeout) as client:
-                    with client.stream("GET", url) as response:
-                        if not 200 <= response.status_code < 300:
-                            raise NiosError(
-                                f"HTTP file download failed (HTTP {response.status_code}).")
-                        for chunk in response.iter_bytes():
-                            out.write(chunk)
+                if protocol == "http":
+                    with httpx.Client(auth=None, cookies=None, trust_env=False,
+                                      follow_redirects=False, timeout=self.timeout) as client:
+                        with client.stream("GET", url) as response:
+                            if not 200 <= response.status_code < 300:
+                                raise NiosError(
+                                    f"HTTP file download failed (HTTP {response.status_code}).")
+                            for chunk in response.iter_bytes():
+                                out.write(chunk)
+                elif protocol == "ftp":
+                    ftp = ftplib.FTP()
+                    try:
+                        ftp.connect(self._origin.host, 21, timeout=self.timeout)
+                        ftp.login()
+                        ftp.set_pasv(True)
+                        ftp.retrbinary("RETR " + remote.lstrip("/"), out.write)
+                    finally:
+                        ftp.close()
+                else:
+                    # 0.8.7 preserves caller-supplied file objects. A duplicate
+                    # descriptor also keeps our fsync handle valid if it closes one.
+                    with os.fdopen(os.dup(out.fileno()), "wb") as transfer:
+                        tftpy.TftpClient(self._origin.host, port=69).download(
+                            remote.lstrip("/"), transfer,
+                            timeout=min(self.timeout, 5), retries=3)
                 out.flush()
                 os.fsync(out.fileno())
             # Atomic publication refuses even a destination created during transfer.
             os.link(temporary, destination)
-        except httpx.TimeoutException:
-            raise NiosError("HTTP file download timed out.") from None
-        except (OSError, httpx.HTTPError):
+        except (httpx.TimeoutException, TimeoutError, tftpy.TftpTimeout):
+            raise NiosError(f"{protocol.upper()} file download timed out.") from None
+        except (OSError, httpx.HTTPError, ftplib.Error, tftpy.TftpException):
             raise NiosError(
-                "HTTP file download failed; no existing destination was overwritten.") from None
+                f"{protocol.upper()} file download failed; "
+                "no existing destination was overwritten.") from None
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

@@ -267,7 +267,9 @@ class NiosFileManager(App):
             "          [--insecure] (disables certificate checks; lab use only)\n"
             " /list [directory] (use /list / to return to root)\n"
             " /upload LOCAL [REMOTE]\n"
-            " /download [REMOTE [LOCAL]] [--output PATH] (existing files: HTTP distribution)\n"
+            " /download [REMOTE [LOCAL]] [--output PATH] [--protocol http|ftp|tftp]\n"
+            "   Existing files: HTTP (default, unauthenticated, unencrypted),\n"
+            "   FTP (anonymous, unencrypted), TFTP (unauthenticated, unencrypted).\n"
             " /download --artifact backup|logs|support --output PATH (generated: WAPI)\n"
             " /disconnect   /help   /quit"
         )
@@ -529,6 +531,7 @@ class NiosFileManager(App):
             return
         positional: list[str] = []
         output: str | None = None
+        protocol: str | None = None
         index = 0
         while index < len(args):
             argument = args[index]
@@ -543,6 +546,16 @@ class NiosFileManager(App):
                     return
                 output = args[index + 1]
                 index += 2
+            elif argument == "--protocol":
+                if (
+                    protocol is not None
+                    or index + 1 >= len(args)
+                    or args[index + 1] not in {"http", "ftp", "tftp"}
+                ):
+                    self.log_line("Specify --protocol http|ftp|tftp exactly once.")
+                    return
+                protocol = args[index + 1]
+                index += 2
             elif argument.startswith("-"):
                 self.log_line(f"Unknown download option: {argument}")
                 return
@@ -551,7 +564,7 @@ class NiosFileManager(App):
                 index += 1
         if len(positional) > 2 or (output is not None and len(positional) > 1):
             self.log_line(
-                "Usage: /download [REMOTE [LOCAL]] or /download [REMOTE] --output PATH."
+                "Usage: /download [REMOTE [LOCAL]] [--protocol http|ftp|tftp] or /download [REMOTE] --output PATH [--protocol http|ftp|tftp]."
             )
             return
         if positional:
@@ -581,9 +594,15 @@ class NiosFileManager(App):
                 f"Local destination exists: {local}. Choose a different name; existing files are never overwritten."
             )
             return
+        protocol = protocol or "http"
+        label = {
+            "http": "unauthenticated HTTP",
+            "ftp": "anonymous FTP",
+            "tftp": "unauthenticated TFTP",
+        }[protocol]
         self._dispatch(
-            f"Downloading {remote} via unauthenticated HTTP (unencrypted)",
-            lambda: client.download(remote, str(local)),
+            f"Downloading {remote} via {label} (unencrypted)",
+            lambda: client.download(remote, str(local), protocol=protocol),
             self._finish,
             self.generation,
         )

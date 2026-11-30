@@ -1,5 +1,8 @@
 import json
 import base64
+import ftplib
+import io
+import logging
 from pathlib import Path
 import ssl
 import tempfile
@@ -8,11 +11,134 @@ from urllib.parse import quote
 from unittest.mock import patch
 
 import httpx
+import tftpy
 
 from nios_client import NiosClient, NiosError
 
 
 class ClientTests(unittest.TestCase):
+    def test_tftp_transport_logs_do_not_expose_peer_payloads(self):
+        for name in ("TftpContext", "TftpPacketFactory"):
+            logger = logging.getLogger("tftpy." + name)
+            record = logger.makeRecord(
+                logger.name, logging.WARNING, __file__, 0,
+                "private peer payload %s", ("private-value",), None,
+            )
+            record.exc_text = "private cached exception"
+            self.assertTrue(logger.filter(record))
+            self.assertNotIn("private", record.getMessage())
+            self.assertIsNone(record.exc_text)
+
+    def test_anonymous_download_transports(self):
+        payload = b"\x00\xff\r\nbinary"
+        for protocol in ("ftp", "tftp"):
+            for timeout in (2, 30):
+                with self.subTest(protocol=protocol, timeout=timeout), \
+                        tempfile.TemporaryDirectory() as directory, \
+                        patch("nios_client.ftplib.FTP") as ftp, \
+                        patch("nios_client.tftpy.TftpClient") as tftp, \
+                        patch("nios_client.httpx.Client") as http:
+                    client = NiosClient("grid.example:8443", timeout=timeout)
+                    client._secrets = ("application-password",)
+                    handles = []
+                    def write_ftp(command, callback):
+                        handles.append(callback.__wrapped__.__self__)
+                        callback(payload)
+                    def write_tftp(filename, output, **kwargs):
+                        handles.append(output)
+                        output.write(payload)
+                        # Also support a library closing a supplied file object.
+                        output.close()
+                    ftp.return_value.retrbinary.side_effect = write_ftp
+                    tftp.return_value.download.side_effect = write_tftp
+                    destination = Path(directory) / "file"
+                    client.download("/nested/file", destination, protocol=protocol)
+                    self.assertEqual(destination.read_bytes(), payload)
+                    self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+                    self.assertTrue(all(handle.closed for handle in handles))
+                    self.assertEqual(list(Path(directory).iterdir()), [destination])
+                    http.assert_not_called()
+                    if protocol == "ftp":
+                        ftp.return_value.connect.assert_called_once_with(
+                            "grid.example", 21, timeout=timeout)
+                        ftp.return_value.login.assert_called_once_with()
+                        ftp.return_value.set_pasv.assert_called_once_with(True)
+                        self.assertEqual(ftp.return_value.retrbinary.call_args.args[0],
+                                         "RETR nested/file")
+                        ftp.return_value.close.assert_called_once_with()
+                        tftp.assert_not_called()
+                    else:
+                        tftp.assert_called_once_with("grid.example", port=69)
+                        self.assertEqual(tftp.return_value.download.call_args.args[0],
+                                         "nested/file")
+                        self.assertEqual(tftp.return_value.download.call_args.kwargs,
+                                         {"timeout": min(timeout, 5), "retries": 3})
+                        ftp.assert_not_called()
+
+    def test_anonymous_download_failure_cleanup(self):
+        for protocol, error in (("ftp", ftplib.error_perm("secret peer text")),
+                                ("ftp", TimeoutError("secret")),
+                                ("tftp", tftpy.TftpException("secret peer text")),
+                                ("tftp", tftpy.TftpTimeout("secret"))):
+            with self.subTest(protocol=protocol, error=type(error)), \
+                    tempfile.TemporaryDirectory() as directory, \
+                    patch("nios_client.ftplib.FTP") as ftp, \
+                    patch("nios_client.tftpy.TftpClient") as tftp, \
+                    patch("nios_client.httpx.Client") as http:
+                handles = []
+                def fail_ftp(command, callback):
+                    handles.append(callback.__wrapped__.__self__)
+                    callback(b"partial")
+                    raise error
+                def fail_tftp(filename, output, **kwargs):
+                    handles.append(output)
+                    output.write(b"partial")
+                    raise error
+                ftp.return_value.retrbinary.side_effect = fail_ftp
+                tftp.return_value.download.side_effect = fail_tftp
+                with self.assertRaises(NiosError) as raised:
+                    NiosClient("grid.example").download(
+                        "/file", Path(directory) / "file", protocol=protocol)
+                self.assertNotIn("secret", str(raised.exception))
+                self.assertEqual(list(Path(directory).iterdir()), [])
+                self.assertTrue(all(handle.closed for handle in handles))
+                http.assert_not_called()
+                if protocol == "ftp":
+                    ftp.return_value.close.assert_called_once_with()
+                    tftp.assert_not_called()
+                else:
+                    ftp.assert_not_called()
+
+    def test_download_protocol_preflight(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("nios_client.ftplib.FTP") as ftp, \
+                patch("nios_client.tftpy.TftpClient") as tftp, \
+                patch("nios_client.tempfile.NamedTemporaryFile") as temporary:
+            destination = Path(directory) / "existing"
+            destination.write_bytes(b"keep")
+            for protocol in ("ftp", "tftp", "FTP", "https", None):
+                with self.assertRaises(NiosError):
+                    NiosClient("grid.example").download(
+                        "/file", destination, protocol=protocol)
+            with self.assertRaisesRegex(NiosError, "IPv6"):
+                NiosClient("[::1]:8443").download(
+                    "/file", Path(directory) / "new", protocol="tftp")
+            ftp.assert_not_called()
+            tftp.assert_not_called()
+            temporary.assert_not_called()
+            self.assertEqual(destination.read_bytes(), b"keep")
+
+    def test_installed_tftpy_preserves_caller_file_object(self):
+        from tftpy.TftpContexts import TftpContextClientDownload
+        output = io.BytesIO()
+        with patch("tftpy.TftpContexts.socket.socket"), \
+                patch("tftpy.TftpContexts.socket.gethostbyname", return_value="127.0.0.1"):
+            context = TftpContextClientDownload(
+                "grid.example", 69, "file", output, {}, None, 2, retries=3)
+            context.end()
+        self.assertFalse(output.closed)
+        output.close()
+
     def client(self, handler):
         client = NiosClient("grid.example")
         client._gift.conn = httpx.Client(
