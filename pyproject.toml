@@ -37,3 +37,6 @@ dependencies = [
     "uc-micro-py>=2.0.0",
     "urllib3==2.6.3",
 ]
+
+[tool.ty.environment]
+python = ".venv"

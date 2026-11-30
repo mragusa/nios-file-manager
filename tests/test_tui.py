@@ -142,6 +142,24 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                 activity = repr(app.screen.query_one("#activity").lines)
                 self.assertNotIn("lab-secret", activity)
 
+    async def test_failed_connection_redacts_password_after_callback_returns(self) -> None:
+        app = NiosFileManager()
+        fake_client = Mock()
+        secret = "synthetic-connect-secret"
+        fake_client.connect.side_effect = ValueError(f"Rejected {secret}")
+        with patch("main.NiosClient", return_value=fake_client):
+            async with app.run_test(size=(100, 30)):
+                with patch.object(app, "_finish") as finish:
+                    app._connect_result(
+                        ("nios-lab.example", "operator", secret), "2.13", None
+                    )
+                    await self.wait_until(lambda: finish.called)
+                    error = finish.call_args.args[1]
+                    self.assertIn("[redacted]", str(error))
+                    self.assertNotIn(secret, str(error))
+                    self.assertIsNone(app.client)
+                    fake_client.disconnect.assert_called_once()
+
     async def test_command_history_navigation_and_deduplication(self) -> None:
         app = NiosFileManager()
         async with app.run_test(size=(100, 30)) as pilot:

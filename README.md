@@ -197,7 +197,17 @@ Offline tests require no appliance or extra test dependency:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-They cover the WAPI request sequence with mocked HTTP responses, TLS options,
+After `uv sync`, run the application's static checks:
+
+```sh
+uvx ty check main.py
+uvx ruff check main.py
+```
+
+Ty is configured to resolve dependencies from the project's `.venv`, rather
+than an unrelated activated environment. These commands check `main.py` only.
+
+The offline tests cover the WAPI request sequence with mocked HTTP responses, TLS options,
 pagination, malformed responses, path and transfer-URL validation, safe download
 publication, and headless TUI interactions. Mocked tests do not prove live
 appliance compatibility.
