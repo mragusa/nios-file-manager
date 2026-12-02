@@ -262,6 +262,7 @@ dependencies = [
     { name = "rich" },
     { name = "syslog-rfc5424-formatter" },
     { name = "textual" },
+    { name = "tftpy" },
     { name = "typing-extensions" },
     { name = "typing-inspection" },
     { name = "uc-micro-py" },
@@ -297,6 +298,7 @@ requires-dist = [
     { name = "rich", specifier = ">=14.3.0" },
     { name = "syslog-rfc5424-formatter", specifier = "==1.2.3" },
     { name = "textual", specifier = ">=8.2.0" },
+    { name = "tftpy", specifier = "==0.8.7" },
     { name = "typing-extensions", specifier = "==4.15.0" },
     { name = "typing-inspection", specifier = "==0.4.2" },
     { name = "uc-micro-py", specifier = ">=2.0.0" },
@@ -430,6 +432,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/00/21/39a76b01bd5eea82a04baaca7580e105d8c59450df03998345bb2cfb307b/textual-8.2.8.tar.gz", hash = "sha256:3f106a9fbc73e39dd266c9712432087de78a6d644084c7c241d6a25c3169115b", size = 1860502, upload-time = "2026-06-30T06:51:24.495Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/fb/be/35261223d9416a0751cdff1c7b4a6f881387218a12d439fe22fefebc8c04/textual-8.2.8-py3-none-any.whl", hash = "sha256:267375fd402dc8d981457212efa71f0e3365fd17bba144ba9bb3ed7563cb374a", size = 731418, upload-time = "2026-06-30T06:51:26.364Z" },
+]
+
+[[package]]
+name = "tftpy"
+version = "0.8.7"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/4c/4f/92f31ab66baf5147d3c080d1a0820b68bced08a1fe5d3565868118649c81/tftpy-0.8.7.tar.gz", hash = "sha256:e8a5aa092dab2e1cbb9b94392036827b808dc37eb6cf1b1ab33c81957b3f5fe2", size = 73943, upload-time = "2026-02-04T15:38:37.455Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/11/87/83b028117ecd2d988b10884c78c798d3bffc0a8ecb9645b03aecffe2637f/tftpy-0.8.7-py3-none-any.whl", hash = "sha256:59289b269ed6e0a7c8762301f99b56814026758b3137a90c9c3e677881efc853", size = 28576, upload-time = "2026-02-04T15:38:36.002Z" },
 ]
 
 [[package]]
